@@ -1208,6 +1208,7 @@ tbody tr.selected { background: rgba(13, 148, 136, 0.1); }
   gap: 8px;
   align-content: start;
   min-width: 0;
+  justify-items: center;
 }
 
 .teleop-video-wrap {
@@ -1215,7 +1216,9 @@ tbody tr.selected { background: rgba(13, 148, 136, 0.1); }
   border: 1px solid var(--line);
   border-radius: var(--radius);
   overflow: hidden;
-  min-height: 320px;
+  width: min(100%, 920px);
+  min-height: 0;
+  aspect-ratio: 16 / 9;
   background: #0f172a;
 }
 
