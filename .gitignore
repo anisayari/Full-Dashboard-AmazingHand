@@ -1,0 +1,13 @@
+.venv/
+.ruff_cache/
+__pycache__/
+*.pyc
+.DS_Store
+
+config/user_config.json
+reports/
+logs/
+
+web/node_modules/
+web/dist/
+web/*.tsbuildinfo
