@@ -712,10 +712,13 @@ export default function MediaPipeTeleop({
   const [modelLoadMessage, setModelLoadMessage] = useState<string>('');
   const [modelTrace, setModelTrace] = useState<MotorInferenceTrace | null>(null);
 
+  const controlModeRef = useRef<'direct' | 'inference'>('direct');
   const selectedSessionIdRef = useRef<string>('');
   const selectedModelNameRef = useRef<string>('');
   const preloadSeqRef = useRef<number>(0);
   const pendingTraceDebugKeyRef = useRef<string>('');
+  const activeModelStateRef = useRef<LoadedMotorModelState | null>(null);
+  const traceEnabledRef = useRef<boolean>(false);
 
   const settingsRef = useRef({
     driveEnabled,
@@ -767,13 +770,22 @@ export default function MediaPipeTeleop({
   }, [speed]);
 
   useEffect(() => {
+    controlModeRef.current = controlMode;
+  }, [controlMode]);
+
+  useEffect(() => {
     if (traceEnabled) {
       lastTraceRequestMsRef.current = 0;
-      return;
+    } else {
+      lastTraceRequestMsRef.current = 0;
+      setModelTrace(null);
     }
-    lastTraceRequestMsRef.current = 0;
-    setModelTrace(null);
+    traceEnabledRef.current = traceEnabled;
   }, [traceEnabled]);
+
+  useEffect(() => {
+    activeModelStateRef.current = activeModelState;
+  }, [activeModelState]);
 
   const logMotorDebug = useCallback((event: string, payload?: Record<string, unknown>, level = 'INFO') => {
     void apiPost('/api/debug/frontend-log', {
@@ -801,6 +813,11 @@ export default function MediaPipeTeleop({
     selectedSessionIdRef.current = selectedSessionId;
     selectedModelNameRef.current = selectedModelName;
   }, [selectedModelName, selectedSessionId]);
+
+  useEffect(() => {
+    lastInferenceMsRef.current = 0;
+    lastTraceRequestMsRef.current = 0;
+  }, [controlMode, selectedSessionId, selectedModelName, traceEnabled]);
 
   useEffect(() => {
     pendingSendRef.current = false;
@@ -1095,22 +1112,20 @@ export default function MediaPipeTeleop({
   }, [connected, onError, onSendHandMotorTargets]);
 
   const runModelInference = useCallback(
-    async (features: number[]) => {
-      if (!selectedSessionId || !selectedModelName) {
+    async (sessionId: string, modelName: string, features: number[]) => {
+      if (!sessionId || !modelName) {
         return;
       }
-      const sessionId = selectedSessionId;
-      const modelName = selectedModelName;
       const requestKey = `${hand}:${sessionId}:${modelName}`;
       const now = Date.now();
       const canTraceModel = Boolean(
-        activeModelState
-        && activeModelState.sessionId === sessionId
-        && activeModelState.modelName === modelName
-        && (activeModelState.modelKind === 'mlp' || activeModelState.modelKind === 'mlp_v2')
+        activeModelStateRef.current
+        && activeModelStateRef.current.sessionId === sessionId
+        && activeModelStateRef.current.modelName === modelName
+        && (activeModelStateRef.current.modelKind === 'mlp' || activeModelStateRef.current.modelKind === 'mlp_v2')
       );
       const includeTrace = Boolean(
-        traceEnabled
+        traceEnabledRef.current
         && canTraceModel
         && now - lastTraceRequestMsRef.current >= TRACE_REFRESH_INTERVAL_MS
       );
@@ -1163,7 +1178,7 @@ export default function MediaPipeTeleop({
       }
       if (response.trace && (response.model_kind === 'mlp' || response.model_kind === 'mlp_v2')) {
         setModelTrace(response.trace);
-      } else if (!traceEnabled) {
+      } else if (!traceEnabledRef.current) {
         setModelTrace(null);
       }
       setActiveModelState((current) => {
@@ -1209,7 +1224,7 @@ export default function MediaPipeTeleop({
         }
       }
     },
-    [activeModelState, flushQueuedMotorTargets, hand, logMotorDebug, onSendHandMotorTargets, selectedModelName, selectedSessionId, traceEnabled]
+    [flushQueuedMotorTargets, hand, logMotorDebug, onSendHandMotorTargets]
   );
 
   const stopTeleop = useCallback(async () => {
@@ -1617,10 +1632,10 @@ export default function MediaPipeTeleop({
       }
 
       if (
-        controlMode === 'inference'
+        controlModeRef.current === 'inference'
         && poseFeatures
-        && selectedSessionId
-        && selectedModelName
+        && selectedSessionIdRef.current
+        && selectedModelNameRef.current
         && !calibrationModeRef.current
         && !mismatchRef.current
         && now - lastInferenceMsRef.current >= cfg.sendIntervalMs
@@ -1628,7 +1643,7 @@ export default function MediaPipeTeleop({
       ) {
         inferencePendingRef.current = true;
         lastInferenceMsRef.current = now;
-        void runModelInference(poseFeatures).catch((err) => {
+        void runModelInference(selectedSessionIdRef.current, selectedModelNameRef.current, poseFeatures).catch((err) => {
           const message = err instanceof Error ? err.message : String(err);
           setStatus(`Inference error: ${message}`);
           onError?.(message);
@@ -1637,8 +1652,8 @@ export default function MediaPipeTeleop({
         });
       }
 
-      if (controlMode === 'inference') {
-        if (!selectedSessionId || !selectedModelName) {
+      if (controlModeRef.current === 'inference') {
+        if (!selectedSessionIdRef.current || !selectedModelNameRef.current) {
           setStatus('Choisis un modele IA pour lancer l inference.');
         }
         return;
@@ -1677,7 +1692,7 @@ export default function MediaPipeTeleop({
       lastSentMsRef.current = now;
       flushQueuedCommands();
     },
-    [applyGuidedCalibration, connected, controlMode, flushQueuedCommands, hand, onError, onEvent, onSuggestHand, runModelInference, selectedModelName, selectedSessionId]
+    [applyGuidedCalibration, connected, flushQueuedCommands, hand, onError, onEvent, onSuggestHand, runModelInference]
   );
 
   useEffect(() => {

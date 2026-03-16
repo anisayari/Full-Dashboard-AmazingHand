@@ -618,10 +618,14 @@ export default function MediaPipeDualTeleop({
     right: emptyCommands(),
   });
 
+  const controlModeRef = useRef<'direct' | 'inference'>('direct');
   const selectedSessionByHandRef = useRef<Record<HandName, string>>({ left: '', right: '' });
   const selectedModelByHandRef = useRef<Record<HandName, string>>({ left: '', right: '' });
   const preloadSeqByHandRef = useRef<Record<HandName, number>>({ left: 0, right: 0 });
   const pendingTraceDebugKeyByHandRef = useRef<Record<HandName, string>>({ left: '', right: '' });
+  const activeModelByHandRef = useRef<Record<HandName, LoadedMotorModelState | null>>({ left: null, right: null });
+  const traceEnabledRef = useRef<boolean>(false);
+  const processResultsRef = useRef<(results: MediaPipeResults) => void>(() => {});
 
   const settingsRef = useRef({
     driveEnabled,
@@ -654,12 +658,17 @@ export default function MediaPipeDualTeleop({
   }, [speed]);
 
   useEffect(() => {
+    controlModeRef.current = controlMode;
+  }, [controlMode]);
+
+  useEffect(() => {
     if (traceEnabled) {
       lastTraceRequestMsByHandRef.current = { left: 0, right: 0 };
-      return;
+    } else {
+      lastTraceRequestMsByHandRef.current = { left: 0, right: 0 };
+      setModelTraceByHand({ left: null, right: null });
     }
-    lastTraceRequestMsByHandRef.current = { left: 0, right: 0 };
-    setModelTraceByHand({ left: null, right: null });
+    traceEnabledRef.current = traceEnabled;
   }, [traceEnabled]);
 
   const logMotorDebug = useCallback((event: string, payload?: Record<string, unknown>, level = 'INFO') => {
@@ -679,6 +688,15 @@ export default function MediaPipeDualTeleop({
     selectedSessionByHandRef.current = selectedSessionByHand;
     selectedModelByHandRef.current = selectedModelByHand;
   }, [selectedModelByHand, selectedSessionByHand]);
+
+  useEffect(() => {
+    activeModelByHandRef.current = activeModelByHand;
+  }, [activeModelByHand]);
+
+  useEffect(() => {
+    lastInferenceMsRef.current = 0;
+    lastTraceRequestMsByHandRef.current = { left: 0, right: 0 };
+  }, [controlMode, selectedSessionByHand, selectedModelByHand, traceEnabled]);
 
   useEffect(() => {
     pendingSendRef.current = false;
@@ -1080,9 +1098,9 @@ export default function MediaPipeDualTeleop({
       const now = Date.now();
       const includeTraceByHand: Record<HandName, boolean> = { left: false, right: false };
       (['left', 'right'] as HandName[]).forEach((hand) => {
-        const activeModel = activeModelByHand[hand];
+        const activeModel = activeModelByHandRef.current[hand];
         const canTraceModel = Boolean(
-          traceEnabled
+          traceEnabledRef.current
           && activeModel
           && (activeModel.modelKind === 'mlp' || activeModel.modelKind === 'mlp_v2')
         );
@@ -1164,7 +1182,7 @@ export default function MediaPipeDualTeleop({
         }
         if (item.trace && (item.model_kind === 'mlp' || item.model_kind === 'mlp_v2')) {
           nextTraces[itemHand] = item.trace;
-        } else if (!traceEnabled) {
+        } else if (!traceEnabledRef.current) {
           nextTraces[itemHand] = null;
         }
         setActiveModelByHand((prev) => {
@@ -1211,7 +1229,7 @@ export default function MediaPipeDualTeleop({
           };
         }
       });
-      if (Object.keys(nextTraces).length > 0 || !traceEnabled) {
+      if (Object.keys(nextTraces).length > 0 || !traceEnabledRef.current) {
         setModelTraceByHand((prev) => ({
           left: Object.prototype.hasOwnProperty.call(nextTraces, 'left') ? (nextTraces.left ?? null) : prev.left,
           right: Object.prototype.hasOwnProperty.call(nextTraces, 'right') ? (nextTraces.right ?? null) : prev.right,
@@ -1231,7 +1249,7 @@ export default function MediaPipeDualTeleop({
         flushQueuedMotorTargets();
       }
     },
-    [activeModelByHand, flushQueuedMotorTargets, logMotorDebug, onSendHandMotorTargets, traceEnabled]
+    [flushQueuedMotorTargets, logMotorDebug, onSendHandMotorTargets]
   );
 
   const processResults = useCallback((results: MediaPipeResults) => {
@@ -1286,11 +1304,11 @@ export default function MediaPipeDualTeleop({
     });
 
     const now = performance.now();
-    if (controlMode === 'inference') {
+    if (controlModeRef.current === 'inference') {
       const batchItems: Array<{ hand: HandName; sessionId: string; modelName: string; features: number[] }> = [];
       (['left', 'right'] as HandName[]).forEach((hand) => {
-        const sessionId = selectedSessionByHand[hand];
-        const modelName = selectedModelByHand[hand];
+        const sessionId = selectedSessionByHandRef.current[hand];
+        const modelName = selectedModelByHandRef.current[hand];
         const features = featuresByRobotHand[hand];
         if (!sessionId || !modelName || !features || features.length === 0) {
           return;
@@ -1350,7 +1368,11 @@ export default function MediaPipeDualTeleop({
     pendingSendRef.current = true;
     lastSentMsRef.current = now;
     flushQueued();
-  }, [connected, controlMode, drawPreview, flushQueued, onError, runBatchInference, selectedModelByHand, selectedSessionByHand]);
+  }, [connected, drawPreview, flushQueued, onError, runBatchInference]);
+
+  useEffect(() => {
+    processResultsRef.current = processResults;
+  }, [processResults]);
 
   const stopTeleop = useCallback(async () => {
     runningRef.current = false;
@@ -1459,7 +1481,7 @@ export default function MediaPipeDualTeleop({
       });
       hands.onResults((results: MediaPipeResults) => {
         try {
-          processResults(results);
+          processResultsRef.current(results);
         } catch (err) {
           const message = err instanceof Error ? err.message : String(err);
           setStatus(`Tracking error: ${message}`);
@@ -1514,7 +1536,7 @@ export default function MediaPipeDualTeleop({
       onError?.(message);
       await stopTeleop();
     }
-  }, [connected, onError, onEvent, processResults, stopTeleop]);
+  }, [connected, onError, onEvent, stopTeleop]);
 
   useEffect(() => {
     return () => {
