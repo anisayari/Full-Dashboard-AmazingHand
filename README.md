@@ -1,19 +1,8 @@
 # Full-Dashboard-AmazingHand
 
-Ce dossier contient le dashboard autonome pour **Amazing Hand**. Si ton but est de lancer l'outil, brancher la main, calibrer, piloter et tester l'IA, c'est ici qu'il faut commencer.
+Dashboard autonome pour **Amazing Hand**. C'est le point d'entrée si tu veux brancher la main, la configurer, la calibrer, piloter les moteurs, faire de la téléop caméra et tester des modèles IA sans te battre avec plusieurs outils séparés.
 
-## Ce qu'il y a dedans
-
-- 💻 `web/` : interface React + Vite
-- ⚙️ `api/` : backend FastAPI local
-- 🔩 `mysetup/` : logique Python pour le contrôle, le routage, l'audit et les logs
-- 🧪 `scripts/` : lancement, tests manuels et outils utilitaires
-- 🧷 `config/` : config par défaut et config locale
-- 🗂️ `data/` : datasets sauvegardés
-- 🧠 `models/` : modèles entraînés et artefacts
-- 📡 `esp32/` : firmware bridge ESP32 / Waveshare
-
-## Installation
+## 🚀 Démarrage rapide
 
 ```bash
 cd Full-Dashboard-AmazingHand
@@ -23,40 +12,53 @@ pip install -r requirements.txt
 cd web
 npm install
 cd ..
-```
-
-## Lancement conseillé
-
-```bash
 python scripts/start_web_stack.py
 ```
 
-Par défaut :
+Une fois lancé :
 
-- 🌐 API Python : `http://127.0.0.1:8765`
-- 🖥️ UI web : `http://127.0.0.1:5173`
+- 🌐 API locale : `http://127.0.0.1:8765`
+- 🖥️ Dashboard web : `http://127.0.0.1:5173`
 
-Le script de démarrage vérifie les dépendances Python et Node. Il contrôle aussi `arduino-cli` et le core ESP32 si tu veux flasher le firmware depuis le dashboard.
+Le script de démarrage vérifie l'environnement Python, les dépendances Node et l'outillage ESP32 si tu veux flasher depuis l'interface.
 
-## Les modes principaux
+## 🧭 Ce que tu trouves dans le projet
 
-- 🔌 `Setup` : connexion, détection des ports, attribution des IDs, actions de base
-- 🎯 `Calibration` : positions médianes, directions moteur, couple et sécurité
-- ✋ `3D Control` : vue Three.js, contrôle doigt par doigt, mode pair et téléop MediaPipe
-- 🧠 `IA Training` : dataset, entraînement, chargement de modèles et inférence
-- 🔎 `Diagnostics` : monitoring live, audit matériel, rapports et aide au câblage
+- 💻 `web/` : frontend React + Vite
+- ⚙️ `api/` : API FastAPI locale
+- 🔩 `mysetup/` : logique de contrôle, routage, audit et logs
+- 🧪 `scripts/` : commandes utilitaires et helpers de lancement
+- 🧷 `config/` : configuration par défaut et surcharge locale
+- 🗂️ `data/` : datasets enregistrés
+- 🧠 `models/` : modèles entraînés et artefacts
+- 📡 `esp32/` : bridge ESP32 / Waveshare
 
-## Téléop MediaPipe
+## 🕹️ Les grands modes du dashboard
 
-Le mode téléop peut tourner en mapping direct ou en inférence IA.
+- 🔌 `Setup` : connexion, détection des ports, IDs, actions de base
+- 🎯 `Calibration` : médianes, directions moteur, couple, sécurité
+- ✋ `3D Control` : vue Three.js, contrôle moteur, téléop et pair mode
+- 🧠 `IA Training` : dataset, entraînement, chargement et inférence
+- 🔎 `Diagnostics` : audit matériel, monitoring, rapports
 
-- `Trace MLP live` est maintenant optionnelle
-- quand elle est coupée, le backend n'envoie plus la trace détaillée
-- quand elle est activée, elle se rafraîchit moins souvent que les prédictions pour garder une UI plus fluide
+## 📷 Téléop MediaPipe
 
-En pratique, si tu veux la meilleure réactivité, laisse la trace désactivée et active-la seulement pour inspecter un modèle.
+La téléop caméra peut tourner en deux modes :
 
-## Scripts utiles
+- `Mapping` : la main détectée pilote directement les targets
+- `Inference IA` : les features caméra passent dans les modèles sélectionnés
+
+Quelques points utiles :
+
+- ✅ le changement de mode fonctionne maintenant en live, sans redémarrer la caméra
+- ✅ le changement de modèle pris en compte après `Start Camera` fonctionne aussi
+- ✅ la trace MLP peut être activée ou coupée à la demande
+- ⚡ quand la trace est coupée, le backend n'envoie plus les détails des couches
+- ⚡ quand la trace est activée, elle est rafraîchie moins souvent que la prédiction pour garder une UI plus réactive
+
+Si tu veux la meilleure fluidité, laisse la trace désactivée et active-la uniquement quand tu veux inspecter un modèle.
+
+## 🛠️ Commandes utiles
 
 ```bash
 # API seule
@@ -76,29 +78,31 @@ python scripts/run_audit.py --port /dev/tty.usbmodemXXXX --scans 3
 # Assistant terminal
 python scripts/setup_interactive.py
 
-# Fallback Tk
+# Interface Tk de secours
 python scripts/setup_gui.py
 ```
 
-## Configuration
+## ⚙️ Configuration
 
-- `config/default_config.json` : config par défaut
-- `config/user_config.json` : config locale non versionnée
+Fichiers principaux :
 
-Les identifiants Wi-Fi par défaut sont volontairement neutres :
+- `config/default_config.json` : base versionnée
+- `config/user_config.json` : surcharge locale non versionnée
+
+Valeurs réseau par défaut :
 
 - SSID : `AmazingHand-Setup`
 - Password : `change-me`
 - TCP Port : `7777`
 - Host/IP : `esp32.local`
 
-Pense à les changer avant de flasher un ESP32 sur ton réseau.
+Change-les avant de flasher un ESP32 sur un vrai réseau.
 
-## Compatibilité
+## 🧱 Compatibilité
 
-Le dossier s'appelle `Full-Dashboard-AmazingHand`, mais les variables `MYSETUP_*` et le package Python `mysetup` restent en place pour éviter de casser les scripts existants.
+Le dossier s'appelle `Full-Dashboard-AmazingHand`, mais le package Python et plusieurs variables gardent le préfixe `MYSETUP_*`. C'est volontaire, pour éviter de casser les scripts et les automatisations déjà en place.
 
-Variables courantes :
+Variables fréquentes :
 
 - `MYSETUP_LOGS_ENABLED=true|false`
 - `MYSETUP_LOG_ROOT=/chemin/vers/un/dossier`
@@ -107,7 +111,7 @@ Variables courantes :
 - `ARDUINO_TCP_HOST=127.0.0.1`
 - `ARDUINO_TCP_PORT=7777`
 
-## Référence
+## 🔗 Référence
 
-Si tu veux retrouver la base mécanique, la doc d'assemblage ou les autres ressources d'origine, elles viennent du dépôt source :
+La base mécanique, la documentation d'assemblage et les ressources d'origine viennent du projet source :
 [Amazing Hand original project](https://github.com/pollen-robotics/AmazingHand)
