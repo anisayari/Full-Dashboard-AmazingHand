@@ -7,6 +7,7 @@ import os
 import shlex
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import time
@@ -91,6 +92,158 @@ def _tool_path(name: str) -> str:
     return shutil.which(name) or ""
 
 
+def _safe_int(text: str) -> int | None:
+    raw = str(text or "").strip()
+    if not raw:
+        return None
+    try:
+        return int(raw)
+    except Exception:
+        return None
+
+
+def _process_rows() -> list[tuple[int, int, str]]:
+    if os.name == "nt":
+        return []
+    proc = subprocess.run(
+        ["ps", "-axo", "pid=,ppid=,command="],
+        cwd=str(ROOT),
+        capture_output=True,
+        text=True,
+    )
+    rows: list[tuple[int, int, str]] = []
+    if proc.returncode != 0:
+        return rows
+    for line in proc.stdout.splitlines():
+        parts = line.strip().split(None, 2)
+        if len(parts) < 3:
+            continue
+        pid = _safe_int(parts[0])
+        ppid = _safe_int(parts[1])
+        if pid is None or ppid is None:
+            continue
+        rows.append((pid, ppid, parts[2].strip()))
+    return rows
+
+
+def _process_index() -> dict[int, tuple[int, str]]:
+    return {pid: (ppid, command) for pid, ppid, command in _process_rows()}
+
+
+def _looks_like_stack_parent(command: str) -> bool:
+    text = command.strip().lower()
+    if not text:
+        return False
+    return any(token in text for token in ("uvicorn", "vite", "npm run dev", "node ", "python "))
+
+
+def _listening_pids(port: int) -> list[int]:
+    lsof = _tool_path("lsof")
+    if not lsof or port <= 0:
+        return []
+    proc = subprocess.run(
+        [lsof, "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-t"],
+        cwd=str(ROOT),
+        capture_output=True,
+        text=True,
+    )
+    if proc.returncode not in {0, 1}:
+        return []
+    seen: set[int] = set()
+    pids: list[int] = []
+    for line in proc.stdout.splitlines():
+        pid = _safe_int(line)
+        if pid is None or pid <= 0 or pid == os.getpid() or pid in seen:
+            continue
+        seen.add(pid)
+        pids.append(pid)
+    return pids
+
+
+def _port_bindable(host: str, port: int) -> bool:
+    family = socket.AF_INET6 if ":" in host else socket.AF_INET
+    sock = socket.socket(family, socket.SOCK_STREAM)
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        sock.bind((host, port))
+        return True
+    except OSError:
+        return False
+    finally:
+        sock.close()
+
+
+def _terminate_pid(pid: int, grace_s: float = 3.0) -> None:
+    if pid <= 0:
+        return
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return
+    except Exception:
+        return
+
+    deadline = time.time() + grace_s
+    while time.time() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return
+        except Exception:
+            break
+        time.sleep(0.1)
+
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except Exception:
+        pass
+
+
+def _free_port(host: str, port: int, label: str) -> None:
+    if port <= 0 or _port_bindable(host, port):
+        return
+
+    print(f"[preflight] {label} port {port} is busy, stopping existing listener(s)...")
+    deadline = time.time() + 8.0
+    while time.time() < deadline:
+        pids = _listening_pids(port)
+        if not pids:
+            if _port_bindable(host, port):
+                print(f"[preflight] {label} port {port} is now free")
+                return
+            time.sleep(0.2)
+            continue
+
+        proc_index = _process_index()
+        targets: list[int] = []
+        seen: set[int] = set()
+        for pid in pids:
+            if pid not in seen:
+                targets.append(pid)
+                seen.add(pid)
+            parent = proc_index.get(pid)
+            if parent is None:
+                continue
+            ppid, _ = parent
+            parent_info = proc_index.get(ppid)
+            if parent_info is None:
+                continue
+            _, parent_command = parent_info
+            if ppid > 1 and ppid not in seen and _looks_like_stack_parent(parent_command):
+                targets.append(ppid)
+                seen.add(ppid)
+
+        print(f"[preflight] {label} port {port}: killing pid(s) {', '.join(str(pid) for pid in targets)}")
+        for pid in targets:
+            _terminate_pid(pid)
+        time.sleep(0.2)
+        if _port_bindable(host, port):
+            print(f"[preflight] {label} port {port} is now free")
+            return
+
+    raise RuntimeError(f"{label} port {port} is still busy after cleanup")
+
+
 def _check_esp32_core(arduino_cli_path: str) -> bool:
     if not arduino_cli_path:
         return False
@@ -165,6 +318,9 @@ def main() -> int:
         if not node_modules.exists():
             print("[setup] Installing frontend dependencies with npm install...")
             _run_check(["npm", "install"], WEB_DIR, "npm install")
+
+    _free_port(args.api_host, args.api_port, "API")
+    _free_port(args.web_host, args.web_port, "WEB")
 
     backend_cmd = [
         sys.executable,

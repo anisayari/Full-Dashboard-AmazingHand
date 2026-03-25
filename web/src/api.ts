@@ -207,6 +207,43 @@ export interface PreflightReport {
   suggestions: string[];
 }
 
+export type PianoFingerName = 'index' | 'middle' | 'ring';
+
+export interface GeminiPianoPlanStep {
+  key: string;
+  hand: HandName;
+  finger: PianoFingerName;
+  duration_ms: number;
+}
+
+export interface GeminiPianoPlan {
+  title: string;
+  summary: string;
+  tempo_bpm: number;
+  spoken_text: string;
+  steps: GeminiPianoPlanStep[];
+}
+
+export interface GeminiPianoComposeResponse {
+  ok: boolean;
+  plan: GeminiPianoPlan;
+  audio_base64?: string | null;
+  audio_mime?: string | null;
+  model: string;
+  tts_model?: string | null;
+  voice_name?: string | null;
+  fixed_notes_by_hand?: Record<HandName, Record<PianoFingerName, string>>;
+}
+
+export interface GeminiPianoLiveTokenResponse {
+  ok: boolean;
+  token: string;
+  model: string;
+  voice_name?: string | null;
+  fixed_notes_by_hand: Record<HandName, Record<PianoFingerName, string>>;
+  system_instruction: string;
+}
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const response = await fetch(path, {
     ...init,

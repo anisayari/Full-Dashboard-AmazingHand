@@ -1421,6 +1421,450 @@ tbody tr.selected { background: rgba(13, 148, 136, 0.1); }
   flex-wrap: wrap;
 }
 
+/* ── IA Piano ────────────────────────────────────────────────── */
+.piano-panel {
+  display: grid;
+  gap: 16px;
+}
+
+.piano-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+}
+
+.piano-head h3 {
+  margin: 0;
+  font-size: 0.95rem;
+}
+
+.piano-head p {
+  margin: 4px 0 0;
+  color: var(--muted);
+  font-size: 0.74rem;
+}
+
+.piano-live-card {
+  display: grid;
+  gap: 12px;
+  padding: 14px;
+  border-radius: 18px;
+  border: 1px solid rgba(8, 145, 178, 0.16);
+  background:
+    radial-gradient(circle at top left, rgba(8, 145, 178, 0.12), transparent 38%),
+    linear-gradient(180deg, rgba(250, 252, 255, 0.98), rgba(242, 247, 255, 0.98));
+}
+
+.piano-live-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+}
+
+.piano-live-head strong {
+  display: block;
+  font-size: 0.86rem;
+}
+
+.piano-live-head span {
+  display: block;
+  margin-top: 4px;
+  color: var(--muted);
+  font-size: 0.72rem;
+}
+
+.piano-transcript-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.piano-live-meter-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.piano-live-meter {
+  display: grid;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: 14px;
+  border: 1px solid rgba(15, 23, 42, 0.08);
+  background: rgba(255, 255, 255, 0.78);
+}
+
+.piano-live-meter-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+
+.piano-live-meter-head strong {
+  font-size: 0.76rem;
+}
+
+.piano-live-meter-head span {
+  color: var(--muted);
+  font-size: 0.68rem;
+  font-family: 'JetBrains Mono', monospace;
+}
+
+.piano-live-meter-track {
+  height: 10px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.08);
+  overflow: hidden;
+}
+
+.piano-live-meter-track span {
+  display: block;
+  height: 100%;
+  min-width: 2px;
+  border-radius: inherit;
+  background: linear-gradient(90deg, rgba(14, 165, 233, 0.55), rgba(6, 182, 212, 0.95));
+  transition: width 80ms linear;
+}
+
+.piano-live-meter-track.output span {
+  background: linear-gradient(90deg, rgba(34, 197, 94, 0.55), rgba(16, 185, 129, 0.95));
+}
+
+.piano-live-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.piano-live-badge {
+  padding: 5px 10px;
+  border-radius: 999px;
+  border: 1px solid rgba(15, 23, 42, 0.08);
+  background: rgba(255, 255, 255, 0.72);
+  color: var(--muted);
+  font-size: 0.68rem;
+  font-weight: 600;
+}
+
+.piano-live-badge.active {
+  color: #0f766e;
+  border-color: rgba(13, 148, 136, 0.25);
+  background: rgba(13, 148, 136, 0.08);
+}
+
+.piano-live-badge.hot {
+  color: #b45309;
+  border-color: rgba(217, 119, 6, 0.28);
+  background: rgba(245, 158, 11, 0.12);
+}
+
+.piano-transcript-box {
+  display: grid;
+  gap: 6px;
+  padding: 12px;
+  border-radius: 14px;
+  border: 1px solid rgba(15, 23, 42, 0.08);
+  background: rgba(255, 255, 255, 0.78);
+}
+
+.piano-transcript-box strong {
+  font-size: 0.76rem;
+}
+
+.piano-transcript-box span {
+  min-height: 36px;
+  color: var(--muted);
+  font-size: 0.72rem;
+}
+
+.piano-toolbar {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+  align-items: end;
+}
+
+.piano-toolbar > label,
+.piano-toolbar > button {
+  min-width: 0;
+}
+
+.piano-hand-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.piano-hand-card {
+  display: grid;
+  gap: 12px;
+  padding: 14px;
+  border-radius: 18px;
+  border: 1px solid rgba(17, 24, 39, 0.08);
+  background: linear-gradient(180deg, rgba(255, 255, 255, 0.95), rgba(248, 250, 252, 0.96));
+  box-shadow: 0 16px 34px rgba(15, 23, 42, 0.08);
+}
+
+.piano-hand-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.piano-hand-head strong {
+  display: block;
+  font-size: 0.86rem;
+}
+
+.piano-hand-head span {
+  display: block;
+  margin-top: 4px;
+  color: var(--muted);
+  font-size: 0.72rem;
+}
+
+.piano-finger-tune-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.piano-finger-tune-row {
+  display: grid;
+  gap: 8px;
+  padding: 10px;
+  border-radius: 14px;
+  border: 1px solid rgba(15, 23, 42, 0.08);
+  background: rgba(15, 23, 42, 0.025);
+}
+
+.piano-finger-tune-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+}
+
+.piano-finger-tune-head strong {
+  font-size: 0.76rem;
+}
+
+.piano-finger-tune-head span {
+  color: var(--muted);
+  font-size: 0.7rem;
+}
+
+.piano-lane-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.piano-lane {
+  display: grid;
+  gap: 4px;
+  padding: 10px;
+  border-radius: 14px;
+  background: rgba(15, 23, 42, 0.04);
+  border: 1px solid rgba(15, 23, 42, 0.08);
+  transition: background-color 120ms ease, border-color 120ms ease, transform 120ms ease;
+}
+
+.piano-lane strong {
+  font-size: 0.78rem;
+}
+
+.piano-lane span {
+  color: var(--muted);
+  font-size: 0.68rem;
+}
+
+.piano-lane.active {
+  background: rgba(217, 119, 6, 0.14);
+  border-color: rgba(217, 119, 6, 0.35);
+  transform: translateY(-1px);
+}
+
+.piano-align-control {
+  display: grid;
+  gap: 8px;
+}
+
+.piano-align-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.75rem;
+}
+
+.piano-align-head strong {
+  font-size: 0.8rem;
+}
+
+.piano-align-control input[type='range'] {
+  width: 100%;
+}
+
+.piano-align-labels {
+  display: flex;
+  justify-content: space-between;
+  color: var(--muted);
+  font-size: 0.68rem;
+}
+
+.piano-manual-row {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.piano-footer {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  color: var(--muted);
+  font-size: 0.72rem;
+}
+
+.piano-gemini-card {
+  display: grid;
+  gap: 12px;
+  padding: 14px;
+  border-radius: 18px;
+  border: 1px solid rgba(13, 148, 136, 0.16);
+  background:
+    radial-gradient(circle at top right, rgba(13, 148, 136, 0.12), transparent 42%),
+    linear-gradient(180deg, rgba(255, 255, 255, 0.98), rgba(248, 250, 252, 0.98));
+}
+
+.piano-gemini-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+}
+
+.piano-gemini-head strong {
+  display: block;
+  font-size: 0.86rem;
+}
+
+.piano-gemini-head span {
+  display: block;
+  margin-top: 4px;
+  color: var(--muted);
+  font-size: 0.72rem;
+}
+
+.piano-prompt-field {
+  display: grid;
+  gap: 8px;
+}
+
+.piano-prompt-field span {
+  font-size: 0.76rem;
+  font-weight: 600;
+}
+
+.piano-prompt-field textarea {
+  width: 100%;
+  min-height: 92px;
+  resize: vertical;
+}
+
+.piano-note-input {
+  width: 100%;
+  text-transform: uppercase;
+  font-family: 'JetBrains Mono', monospace;
+}
+
+.piano-gemini-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.piano-audio-player {
+  width: 100%;
+}
+
+.piano-plan-card {
+  display: grid;
+  gap: 12px;
+  padding: 12px;
+  border-radius: 16px;
+  border: 1px solid rgba(15, 23, 42, 0.08);
+  background: rgba(255, 255, 255, 0.86);
+}
+
+.piano-plan-head {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 12px;
+}
+
+.piano-plan-head strong {
+  display: block;
+  font-size: 0.84rem;
+}
+
+.piano-plan-head span {
+  display: block;
+  margin-top: 4px;
+  color: var(--muted);
+  font-size: 0.72rem;
+}
+
+.piano-plan-meta {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 6px;
+}
+
+.piano-plan-meta span {
+  padding: 4px 8px;
+  border-radius: 999px;
+  background: rgba(15, 23, 42, 0.05);
+  color: var(--muted);
+  font-size: 0.68rem;
+}
+
+.piano-step-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 8px;
+}
+
+.piano-step-chip {
+  display: grid;
+  gap: 4px;
+  padding: 10px;
+  border-radius: 14px;
+  border: 1px solid rgba(15, 23, 42, 0.08);
+  background: rgba(15, 23, 42, 0.03);
+}
+
+.piano-step-chip strong {
+  font-size: 0.78rem;
+}
+
+.piano-step-chip span {
+  color: var(--muted);
+  font-size: 0.68rem;
+}
+
+.piano-step-chip.active {
+  background: rgba(8, 145, 178, 0.12);
+  border-color: rgba(8, 145, 178, 0.3);
+}
+
 /* ── MLP Trace Flow (compact strip) ─────────────────────────── */
 .trace-flow-panel {
   border: 1px solid rgba(255, 255, 255, 0.06);
@@ -1593,6 +2037,27 @@ tbody tr.selected { background: rgba(13, 148, 136, 0.1); }
 
   .teleop-model-grid {
     grid-template-columns: 1fr;
+  }
+
+  .piano-toolbar,
+  .piano-hand-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .piano-live-meter-grid,
+  .piano-transcript-grid,
+  .piano-finger-tune-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .piano-manual-row {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .piano-live-head,
+  .piano-gemini-head,
+  .piano-plan-head {
+    flex-direction: column;
   }
 
   .trace-output-strip {

@@ -23,13 +23,14 @@ import {
   type SafetyConfig,
   type StateResponse,
 } from './api';
+import AIPianoPanel from './AIPianoPanel';
 import AIHandTrainingPanel from './AIHandTrainingPanel';
 import HandThreeView, { type FingerState } from './HandThreeView';
 import type { NormalizedFingerCommand } from './handPoseModel';
 import MediaPipeDualTeleop from './MediaPipeDualTeleop';
 import MediaPipeTeleop from './MediaPipeTeleop';
 
-const MODES = ['Setup', 'Calibration', '3D Control', 'Entrainement IA mouvement main', 'Diagnostics'] as const;
+const MODES = ['Setup', 'Calibration', '3D Control', 'IA Piano', 'Entrainement IA mouvement main', 'Diagnostics'] as const;
 type Mode = (typeof MODES)[number];
 const THREE_FINGER_LABELS = [
   { finger: 1, name: 'Index' },
@@ -3741,6 +3742,7 @@ export default function App(): JSX.Element {
     { mode: 'Setup', icon: '⚙', label: 'Setup' },
     { mode: 'Calibration', icon: '◎', label: 'Calibration' },
     { mode: '3D Control', icon: '✋', label: '3D Control' },
+    { mode: 'IA Piano', icon: '🎹', label: 'IA Piano' },
     { mode: 'Entrainement IA mouvement main', icon: '🧠', label: 'IA Training' },
     { mode: 'Diagnostics', icon: '🔍', label: 'Diagnostics' },
   ];
@@ -5747,6 +5749,24 @@ export default function App(): JSX.Element {
               connected={connected}
               onResolvePoseTargets={(hand, outputs) => resolvePoseTrainingTargets(hand, outputs)}
               onPreviewPose={(hand, outputs) => previewTrainingPoseOnRealHand(hand, outputs)}
+              onEvent={(message) => pushEvent(message)}
+              onError={(message) => setError(message)}
+            />
+          </section>
+        </main>
+      )}
+
+      {mode === 'IA Piano' && (
+        <main className="grid">
+          <section className="card">
+            <h2 style={{ marginBottom: 2 }}>IA Piano</h2>
+            <p>Mode simple sans camera pour tester une sequence de frappe piano sur index, middle et ring.</p>
+            <AIPianoPanel
+              connected={connected}
+              speed={Math.max(1, Math.floor(safety.max_speed))}
+              onResolvePoseTargets={(hand, outputs) => resolvePoseTrainingTargets(hand, outputs)}
+              onSendHandMotorTargets={(hand, targets, speedVal) => sendHandMotorTargets(hand, targets, speedVal)}
+              onFetchHandPositions={(hand, noisy) => fetchHandPositions(hand, noisy)}
               onEvent={(message) => pushEvent(message)}
               onError={(message) => setError(message)}
             />

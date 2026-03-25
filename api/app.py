@@ -1,7 +1,9 @@
 from __future__ import annotations
 # ruff: noqa: E402
 
+import base64
 import importlib.util
+import io
 import ipaddress
 import json
 import os
@@ -13,6 +15,7 @@ import subprocess
 import sys
 import threading
 import time
+import wave
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -21,6 +24,7 @@ from typing import Any, Literal
 
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
+import httpx
 import numpy as np
 from pydantic import BaseModel, Field
 from sklearn.cross_decomposition import PLSRegression
@@ -30,6 +34,13 @@ from sklearn.linear_model import Ridge
 from sklearn.neighbors import KNeighborsRegressor
 import torch
 import torch.nn as nn
+
+try:
+    from google import genai as google_genai
+    from google.genai import types as google_genai_types
+except Exception:
+    google_genai = None
+    google_genai_types = None
 
 try:
     import xgboost as xgb
@@ -136,8 +147,15 @@ WIFI_DISCOVERY_DEFAULT_MAX_HOSTS = 72
 DISCOVERY_PROFILE_CACHE_TTL_MS = 15_000
 DISCOVERY_ID_PROBE_TIMEOUT_S = 0.025
 DISCOVERY_ID_PROBE_MAX_ID = 32
+GEMINI_API_BASE_URL = "https://generativelanguage.googleapis.com/v1beta/models"
+GEMINI_PIANO_MODEL = os.getenv("GEMINI_PIANO_MODEL", "gemini-2.5-flash")
+GEMINI_PIANO_TTS_MODEL = os.getenv("GEMINI_PIANO_TTS_MODEL", "gemini-2.5-pro-preview-tts")
+GEMINI_PIANO_TTS_VOICE = os.getenv("GEMINI_PIANO_TTS_VOICE", "Kore")
+GEMINI_PIANO_LIVE_MODEL = os.getenv("GEMINI_PIANO_LIVE_MODEL", "gemini-2.5-flash-native-audio-preview-12-2025")
+GEMINI_HTTP_TIMEOUT_S = 45.0
 
 _IPV4_RE = re.compile(r"\b(?:\d{1,3}\.){3}\d{1,3}\b")
+_PIANO_KEY_RE = re.compile(r"^[A-G](?:#|b)?[0-8]$")
 DEBUG_LOGS_ENABLED = os.getenv("MYSETUP_DEBUG_LOGS", "1").strip().lower() in {"1", "true", "yes", "y", "on"}
 DEFAULT_ROUTED_CONTROLLER_IDLE_S = 8.0
 RUN_LOGGER = get_run_logger()
@@ -254,6 +272,18 @@ class ConnectRequest(BaseModel):
 class ProbeRequest(BaseModel):
     min_id: int | None = None
     max_id: int | None = None
+
+
+class GeminiPianoComposeRequest(BaseModel):
+    prompt: str = Field(..., min_length=1, max_length=1200)
+    include_audio: bool = True
+    voice_name: str | None = Field(default=None, max_length=64)
+    fixed_notes_by_hand: dict[str, list[str]] | None = None
+
+
+class GeminiPianoLiveTokenRequest(BaseModel):
+    voice_name: str | None = Field(default=None, max_length=64)
+    fixed_notes_by_hand: dict[str, list[str]] | None = None
 
 
 class ConnectionAuditRequest(BaseModel):
@@ -4667,9 +4697,477 @@ def _arduino_esp32_core_installed(arduino_cli_path: str) -> bool:
     return "esp32:esp32" in text
 
 
+def _gemini_config_locked() -> dict[str, Any]:
+    config = state.config if isinstance(state.config, dict) else {}
+    integrations = config.get("integrations")
+    if not isinstance(integrations, dict):
+        return {}
+    gemini = integrations.get("gemini")
+    return gemini if isinstance(gemini, dict) else {}
+
+
+def _gemini_api_key_locked() -> str:
+    env_key = str(os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY") or "").strip()
+    if env_key:
+        return env_key
+    gemini_cfg = _gemini_config_locked()
+    return str(gemini_cfg.get("api_key") or "").strip()
+
+
+def _gemini_voice_name_locked(requested: str | None) -> str:
+    if requested and str(requested).strip():
+        return str(requested).strip()
+    gemini_cfg = _gemini_config_locked()
+    return str(gemini_cfg.get("tts_voice") or GEMINI_PIANO_TTS_VOICE).strip() or GEMINI_PIANO_TTS_VOICE
+
+
+def _extract_gemini_text(payload: dict[str, Any]) -> str:
+    for candidate in payload.get("candidates") or []:
+        content = candidate.get("content") if isinstance(candidate, dict) else None
+        parts = content.get("parts") if isinstance(content, dict) else None
+        if not isinstance(parts, list):
+            continue
+        for part in parts:
+            if isinstance(part, dict) and isinstance(part.get("text"), str) and part["text"].strip():
+                return str(part["text"]).strip()
+    raise HTTPException(status_code=502, detail="Gemini returned no text candidate")
+
+
+def _extract_gemini_inline_audio(payload: dict[str, Any]) -> tuple[bytes, str]:
+    for candidate in payload.get("candidates") or []:
+        content = candidate.get("content") if isinstance(candidate, dict) else None
+        parts = content.get("parts") if isinstance(content, dict) else None
+        if not isinstance(parts, list):
+            continue
+        for part in parts:
+            if not isinstance(part, dict):
+                continue
+            inline = part.get("inlineData")
+            if not isinstance(inline, dict):
+                continue
+            data = inline.get("data")
+            if not isinstance(data, str) or not data.strip():
+                continue
+            mime_type = str(inline.get("mimeType") or "application/octet-stream").strip() or "application/octet-stream"
+            try:
+                return base64.b64decode(data), mime_type
+            except Exception as exc:
+                raise HTTPException(status_code=502, detail="Gemini returned invalid audio payload") from exc
+    raise HTTPException(status_code=502, detail="Gemini returned no audio candidate")
+
+
+def _pcm_audio_to_wav_bytes(pcm_bytes: bytes, sample_rate_hz: int = 24_000) -> bytes:
+    buffer = io.BytesIO()
+    with wave.open(buffer, "wb") as wav_file:
+        wav_file.setnchannels(1)
+        wav_file.setsampwidth(2)
+        wav_file.setframerate(sample_rate_hz)
+        wav_file.writeframes(pcm_bytes)
+    return buffer.getvalue()
+
+
+def _normalize_piano_plan(raw: Any, fixed_notes_by_hand: dict[str, dict[str, str]]) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        raise HTTPException(status_code=502, detail="Gemini piano plan is not a JSON object")
+
+    title = str(raw.get("title") or "Plan piano Gemini").strip()[:120] or "Plan piano Gemini"
+    summary = str(raw.get("summary") or "").strip()[:400]
+    tempo_bpm = int(clamp(float(raw.get("tempo_bpm") or 100), 40, 240))
+    steps_raw = raw.get("steps")
+    if not isinstance(steps_raw, list):
+        raise HTTPException(status_code=502, detail="Gemini piano plan is missing steps")
+
+    note_to_finger: dict[str, tuple[str, str]] = {}
+    for hand, mapping in fixed_notes_by_hand.items():
+        for finger, note in mapping.items():
+            note_to_finger[note] = (hand, finger)
+
+    normalized_steps: list[dict[str, Any]] = []
+    for item in steps_raw[:32]:
+        if not isinstance(item, dict):
+            continue
+        key = str(item.get("key") or "").strip()
+        if not _PIANO_KEY_RE.match(key):
+            continue
+        mapped = note_to_finger.get(key)
+        hand = str(item.get("hand") or "").strip().lower()
+        if mapped is not None:
+            hand = mapped[0]
+        if hand not in {"left", "right"}:
+            continue
+        finger = str(item.get("finger") or "").strip().lower()
+        if mapped is not None:
+            finger = mapped[1]
+        if finger not in {"index", "middle", "ring"}:
+            continue
+        if fixed_notes_by_hand.get(hand, {}).get(finger) != key:
+            continue
+        duration_ms = int(clamp(float(item.get("duration_ms") or 180), 60, 1500))
+        normalized_steps.append({
+            "key": key,
+            "hand": hand,
+            "finger": finger,
+            "duration_ms": duration_ms,
+        })
+
+    if not normalized_steps:
+        raise HTTPException(status_code=502, detail="Gemini piano plan contains no usable steps")
+
+    spoken_text = str(raw.get("spoken_text") or "").strip()
+    if not spoken_text:
+        short_steps = ", ".join(
+            f"{step['key']} {step['hand']} {step['finger']}" for step in normalized_steps[:10]
+        )
+        spoken_text = f"{title}. {summary or 'Sequence piano prete.'} {short_steps}."
+    spoken_text = spoken_text[:800]
+
+    return {
+        "title": title,
+        "summary": summary,
+        "tempo_bpm": tempo_bpm,
+        "spoken_text": spoken_text,
+        "steps": normalized_steps,
+    }
+
+
+def clamp(value: float, min_value: float, max_value: float) -> float:
+    return max(min_value, min(max_value, value))
+
+
+def _normalize_fixed_piano_notes(raw: Any) -> dict[str, dict[str, str]]:
+    default = {
+        "left": {"index": "C3", "middle": "D3", "ring": "E3"},
+        "right": {"index": "C4", "middle": "D4", "ring": "E4"},
+    }
+    if not isinstance(raw, dict):
+        return default
+
+    normalized: dict[str, dict[str, str]] = {}
+    ordered_fingers = ("index", "middle", "ring")
+    for hand in ("left", "right"):
+        values = raw.get(hand)
+        if not isinstance(values, list) or len(values) < 3:
+            normalized[hand] = default[hand]
+            continue
+        next_map: dict[str, str] = {}
+        for finger, note in zip(ordered_fingers, values[:3], strict=False):
+            text = str(note or "").strip()
+            next_map[finger] = text if _PIANO_KEY_RE.match(text) else default[hand][finger]
+        normalized[hand] = next_map
+    return normalized
+
+
+def _piano_available_notes(fixed_notes_by_hand: dict[str, dict[str, str]]) -> list[str]:
+    notes: list[str] = []
+    for hand in ("left", "right"):
+        for finger in ("index", "middle", "ring"):
+            note = str(fixed_notes_by_hand.get(hand, {}).get(finger) or "").strip().upper()
+            if note and note not in notes:
+                notes.append(note)
+    return notes
+
+
+def _piano_plan_is_balanced(steps: list[dict[str, Any]], fixed_notes_by_hand: dict[str, dict[str, str]]) -> bool:
+    if not steps:
+        return False
+    hand_counts = {"left": 0, "right": 0}
+    used_notes: set[str] = set()
+    for step in steps:
+        hand = str(step.get("hand") or "").strip().lower()
+        key = str(step.get("key") or "").strip().upper()
+        if hand in hand_counts:
+            hand_counts[hand] += 1
+        if key:
+            used_notes.add(key)
+    required_notes = _piano_available_notes(fixed_notes_by_hand)
+    return hand_counts["left"] > 0 and hand_counts["right"] > 0 and all(note in used_notes for note in required_notes)
+
+
+def _build_piano_live_system_instruction(fixed_notes_by_hand: dict[str, dict[str, str]]) -> str:
+    left_notes = fixed_notes_by_hand["left"]
+    right_notes = fixed_notes_by_hand["right"]
+    return (
+        "Tu es un compositeur de melodies pour un robot piano Amazing Hand.\n"
+        "Tu reponds UNIQUEMENT en francais, tres bref.\n"
+        "\n"
+        "Notes disponibles (les seules que tu peux utiliser):\n"
+        f"  {left_notes['index']}, {left_notes['middle']}, {left_notes['ring']}, "
+        f"{right_notes['index']}, {right_notes['middle']}, {right_notes['ring']}\n"
+        "\n"
+        "QUAND ON TE DEMANDE DE JOUER:\n"
+        "Tu dois COMPOSER une MELODIE = une sequence LONGUE de notes dans un ORDRE PRECIS.\n"
+        "Une melodie c'est PAS la liste des notes disponibles. C'est une SEQUENCE avec:\n"
+        "- Des repetitions de notes\n"
+        "- Des motifs qui montent et descendent\n"
+        "- Au moins 15 a 30 notes dans la sequence\n"
+        "- Du rythme et de la structure\n"
+        "- Les DEUX mains utilisees dans la meme sequence\n"
+        "- Les 6 notes fixes utilisees au moins une fois chacune au debut de la melodie\n"
+        "- Des retours reguliers sur la main gauche, pas seulement la main droite\n"
+        "\n"
+        "FORMAT OBLIGATOIRE:\n"
+        "1. UNE phrase courte (max 6 mots)\n"
+        "2. DIRECTEMENT la sequence de notes, separees par des virgules\n"
+        "\n"
+        "EXEMPLE CORRECT pour un air melancolique:\n"
+        "'Voici un air triste. D3, C3, D3, E3, D3, C3, C3, D4, C4, D4, E4, D4, C4, C4, D3, C3, E3, D3, C3.'\n"
+        "\n"
+        "INTERDIT:\n"
+        "- Lister les notes disponibles ('on peut utiliser C3, D3, E3...' = INTERDIT)\n"
+        "- Demander confirmation ('ca te va?' = INTERDIT)\n"
+        "- Reflechir a voix haute\n"
+        "- Donner moins de 10 notes\n"
+        "- Repondre avec juste les 6 notes de base sans ordre melodique\n"
+        "- Repondre avec seulement la main droite ou seulement la main gauche\n"
+        "\n"
+        "Compose TOUJOURS directement. Ne demande JAMAIS confirmation.\n"
+        "Si l'utilisateur parle d'autre chose, reponds normalement en francais, tres court."
+    )
+
+
+async def _gemini_generate_piano_plan(
+    api_key: str,
+    user_prompt: str,
+    fixed_notes_by_hand: dict[str, dict[str, str]],
+) -> dict[str, Any]:
+    schema = {
+        "type": "OBJECT",
+        "properties": {
+            "title": {"type": "STRING"},
+            "summary": {"type": "STRING"},
+            "tempo_bpm": {"type": "INTEGER"},
+            "spoken_text": {"type": "STRING"},
+            "steps": {
+                "type": "ARRAY",
+                "items": {
+                    "type": "OBJECT",
+                    "properties": {
+                        "key": {"type": "STRING"},
+                        "hand": {"type": "STRING", "enum": ["left", "right"]},
+                        "finger": {"type": "STRING", "enum": ["index", "middle", "ring"]},
+                        "duration_ms": {"type": "INTEGER"},
+                    },
+                    "required": ["key", "hand", "finger", "duration_ms"],
+                },
+            },
+        },
+        "required": ["title", "summary", "tempo_bpm", "spoken_text", "steps"],
+    }
+    left_notes = fixed_notes_by_hand["left"]
+    right_notes = fixed_notes_by_hand["right"]
+    fixed_note_instructions = (
+        "Les mains ne peuvent pas se deplacer.\n"
+        "Chaque main reste fixee sur exactement 3 notes adjacentes, une par doigt.\n"
+        f"Main left: index={left_notes['index']}, middle={left_notes['middle']}, ring={left_notes['ring']}.\n"
+        f"Main right: index={right_notes['index']}, middle={right_notes['middle']}, ring={right_notes['ring']}.\n"
+        "Tu dois utiliser uniquement ces notes-la. Aucune autre note n'est autorisee.\n"
+        "Le doigt doit toujours correspondre a la note fixe associee.\n"
+        "Tu dois utiliser les deux mains dans la meme sequence.\n"
+        "Les 6 notes fixes doivent apparaitre au moins une fois chacune.\n"
+        "Ne reste jamais bloque sur les 3 notes de la main right uniquement.\n"
+    )
+    prompt = (
+        "Tu aides un robot piano avec uniquement les doigts index, middle et ring sur les mains left et right.\n"
+        "Genere une courte sequence jouable et simple.\n"
+        "Contraintes:\n"
+        "- Retourne uniquement du JSON valide suivant le schema demande.\n"
+        "- 12 a 24 etapes maximum.\n"
+        "- Une seule touche par etape.\n"
+        "- key au format C4, D#4, A3.\n"
+        "- hand doit etre left ou right.\n"
+        "- finger doit etre index, middle ou ring.\n"
+        "- duration_ms entre 80 et 900.\n"
+        "- summary et spoken_text en francais.\n"
+        "- Si la demande mentionne un morceau connu, produis une version tres courte et simplifiee, pas une partition complete.\n\n"
+        f"{fixed_note_instructions}\n"
+        f"Demande utilisateur:\n{user_prompt.strip()}"
+    )
+    retry_prompt = (
+        f"{prompt}\n\n"
+        "REJET AUTOMATIQUE si la sequence n'utilise pas les deux mains ET les 6 notes fixes.\n"
+        "Avant toute repetition longue, fais apparaitre une fois chacune des 6 notes fixes.\n"
+        "La main gauche doit revenir regulierement dans la sequence."
+    )
+
+    async with httpx.AsyncClient(timeout=GEMINI_HTTP_TIMEOUT_S) as client:
+        last_plan: dict[str, Any] | None = None
+        for prompt_text in (prompt, retry_prompt):
+            payload = {
+                "contents": [{"role": "user", "parts": [{"text": prompt_text}]}],
+                "generationConfig": {
+                    "temperature": 0.7,
+                    "responseMimeType": "application/json",
+                    "responseSchema": schema,
+                },
+            }
+            response = await client.post(
+                f"{GEMINI_API_BASE_URL}/{GEMINI_PIANO_MODEL}:generateContent",
+                headers={
+                    "Content-Type": "application/json",
+                    "x-goog-api-key": api_key,
+                },
+                json=payload,
+            )
+            if response.status_code >= 400:
+                raise HTTPException(status_code=502, detail=f"Gemini plan request failed: {response.text}")
+            body = response.json()
+            text = _extract_gemini_text(body)
+            try:
+                parsed = json.loads(text)
+            except json.JSONDecodeError as exc:
+                raise HTTPException(status_code=502, detail="Gemini returned invalid JSON for piano plan") from exc
+            normalized = _normalize_piano_plan(parsed, fixed_notes_by_hand)
+            last_plan = normalized
+            if _piano_plan_is_balanced(normalized["steps"], fixed_notes_by_hand):
+                return normalized
+
+    if last_plan is None:
+        raise HTTPException(status_code=502, detail="Gemini piano plan generation failed")
+    return last_plan
+
+
+async def _gemini_generate_piano_tts(api_key: str, spoken_text: str, voice_name: str) -> tuple[str, str]:
+    prompt = (
+        "Dis clairement en francais, sur un ton chaleureux et precis, la sequence de touches suivante pour un robot piano. "
+        "Reste court et naturel.\n\n"
+        f"{spoken_text.strip()}"
+    )
+    payload = {
+        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+        "generationConfig": {
+            "responseModalities": ["AUDIO"],
+            "speechConfig": {
+                "voiceConfig": {
+                    "prebuiltVoiceConfig": {
+                        "voiceName": voice_name,
+                    }
+                }
+            },
+        },
+    }
+    async with httpx.AsyncClient(timeout=GEMINI_HTTP_TIMEOUT_S) as client:
+        response = await client.post(
+            f"{GEMINI_API_BASE_URL}/{GEMINI_PIANO_TTS_MODEL}:generateContent",
+            headers={
+                "Content-Type": "application/json",
+                "x-goog-api-key": api_key,
+            },
+            json=payload,
+        )
+    if response.status_code >= 400:
+        raise HTTPException(status_code=502, detail=f"Gemini TTS request failed: {response.text}")
+    body = response.json()
+    audio_bytes, mime_type = _extract_gemini_inline_audio(body)
+    if "wav" in mime_type.lower():
+        return base64.b64encode(audio_bytes).decode("ascii"), "audio/wav"
+    wav_bytes = _pcm_audio_to_wav_bytes(audio_bytes)
+    return base64.b64encode(wav_bytes).decode("ascii"), "audio/wav"
+
+
 @app.get("/api/health")
 def health() -> dict[str, Any]:
     return {"ok": True, "service": "mysetup-api"}
+
+
+@app.post("/api/ai/piano/compose")
+async def compose_piano_with_gemini(req: GeminiPianoComposeRequest) -> dict[str, Any]:
+    with state.lock:
+        api_key = _gemini_api_key_locked()
+        voice_name = _gemini_voice_name_locked(req.voice_name)
+
+    if not api_key:
+        raise HTTPException(
+            status_code=400,
+            detail="Gemini API key missing. Set GEMINI_API_KEY or config.integrations.gemini.api_key.",
+        )
+
+    fixed_notes_by_hand = _normalize_fixed_piano_notes(req.fixed_notes_by_hand)
+    plan = await _gemini_generate_piano_plan(api_key, req.prompt, fixed_notes_by_hand)
+    audio_base64: str | None = None
+    audio_mime: str | None = None
+    if req.include_audio:
+        audio_base64, audio_mime = await _gemini_generate_piano_tts(api_key, plan["spoken_text"], voice_name)
+
+    return {
+        "ok": True,
+        "plan": plan,
+        "audio_base64": audio_base64,
+        "audio_mime": audio_mime,
+        "model": GEMINI_PIANO_MODEL,
+        "tts_model": GEMINI_PIANO_TTS_MODEL if req.include_audio else None,
+        "voice_name": voice_name if req.include_audio else None,
+        "fixed_notes_by_hand": fixed_notes_by_hand,
+    }
+
+
+@app.post("/api/ai/piano/live-token")
+def create_piano_live_token(req: GeminiPianoLiveTokenRequest) -> dict[str, Any]:
+    if google_genai is None or google_genai_types is None:
+        raise HTTPException(status_code=500, detail="google-genai SDK is not available on the backend")
+
+    with state.lock:
+        api_key = _gemini_api_key_locked()
+        voice_name = _gemini_voice_name_locked(req.voice_name)
+
+    if not api_key:
+        raise HTTPException(
+            status_code=400,
+            detail="Gemini API key missing. Set GEMINI_API_KEY or config.integrations.gemini.api_key.",
+        )
+
+    fixed_notes_by_hand = _normalize_fixed_piano_notes(req.fixed_notes_by_hand)
+    system_instruction = _build_piano_live_system_instruction(fixed_notes_by_hand)
+
+    try:
+        client = google_genai.Client(
+            api_key=api_key,
+            http_options=google_genai_types.HttpOptions(api_version="v1alpha"),
+        )
+        token = client.auth_tokens.create(
+            config=google_genai_types.CreateAuthTokenConfig(
+                uses=1,
+                live_connect_constraints=google_genai_types.LiveConnectConstraints(
+                    model=GEMINI_PIANO_LIVE_MODEL,
+                    config=google_genai_types.LiveConnectConfig(
+                        response_modalities=["AUDIO"],
+                        system_instruction=system_instruction,
+                        thinking_config=google_genai_types.ThinkingConfig(thinking_budget=0),
+                        speech_config=google_genai_types.SpeechConfig(
+                            voice_config=google_genai_types.VoiceConfig(
+                                prebuilt_voice_config=google_genai_types.PrebuiltVoiceConfig(
+                                    voice_name=voice_name
+                                )
+                            ),
+                        ),
+                        input_audio_transcription=google_genai_types.AudioTranscriptionConfig(),
+                        output_audio_transcription=google_genai_types.AudioTranscriptionConfig(),
+                        realtime_input_config=google_genai_types.RealtimeInputConfig(
+                            automatic_activity_detection=google_genai_types.AutomaticActivityDetection(
+                                disabled=False,
+                                start_of_speech_sensitivity=google_genai_types.StartSensitivity.START_SENSITIVITY_LOW,
+                                end_of_speech_sensitivity=google_genai_types.EndSensitivity.END_SENSITIVITY_HIGH,
+                                prefix_padding_ms=220,
+                                silence_duration_ms=520,
+                            ),
+                            activity_handling=google_genai_types.ActivityHandling.START_OF_ACTIVITY_INTERRUPTS,
+                            turn_coverage=google_genai_types.TurnCoverage.TURN_INCLUDES_ONLY_ACTIVITY,
+                        ),
+                    ),
+                ),
+                lock_additional_fields=[],
+            )
+        )
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"Gemini live token request failed: {exc}") from exc
+
+    return {
+        "ok": True,
+        "token": str(token.name or ""),
+        "model": GEMINI_PIANO_LIVE_MODEL,
+        "voice_name": voice_name,
+        "fixed_notes_by_hand": fixed_notes_by_hand,
+        "system_instruction": system_instruction,
+    }
 
 
 @app.get("/api/ml/motor-train/status")
