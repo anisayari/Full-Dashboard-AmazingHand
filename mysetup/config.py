@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 import json
+import tempfile
 from copy import deepcopy
 from pathlib import Path
 from typing import Any, Dict
+
+from .utils import finite_angle
 
 APP_ROOT = Path(__file__).resolve().parents[1]
 CONFIG_DIR = APP_ROOT / "config"
@@ -25,10 +28,19 @@ def load_json(path: Path) -> Config:
 
 
 def save_json(path: Path, data: Config) -> None:
-    _ensure_config_dir()
-    with path.open("w", encoding="utf-8") as f:
-        json.dump(data, f, indent=2)
-        f.write("\n")
+    # Never truncate the active calibration if serialization or a write fails.
+    payload = json.dumps(data, indent=2, allow_nan=False) + "\n"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    stream = tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=path.parent, prefix=f".{path.name}.", delete=False
+    )
+    temporary = Path(stream.name)
+    try:
+        with stream:
+            stream.write(payload)
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
 
 
 def merge_dict(base: Config, override: Config) -> Config:
@@ -59,7 +71,7 @@ def hand_expected_ids(config: Config, hand_name: str) -> list[int]:
 
 
 def hand_middle_positions(config: Config, hand_name: str) -> list[float]:
-    return [float(x) for x in config["hands"][hand_name]["middle_pos_deg"]]
+    return [finite_angle(x) for x in config["hands"][hand_name]["middle_pos_deg"]]
 
 
 def hand_motor_directions(config: Config, hand_name: str) -> list[int]:
@@ -69,5 +81,5 @@ def hand_motor_directions(config: Config, hand_name: str) -> list[int]:
     out: list[int] = []
     for idx in range(8):
         value = raw[idx] if idx < len(raw) else DEFAULT_MOTOR_DIRECTION[idx]
-        out.append(1 if float(value) >= 0 else -1)
+        out.append(1 if finite_angle(value) >= 0 else -1)
     return out

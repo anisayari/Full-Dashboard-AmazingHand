@@ -115,3 +115,15 @@ Variables fréquentes :
 
 La base mécanique, la documentation d'assemblage et les ressources d'origine viennent du projet source :
 [Amazing Hand original project](https://github.com/pollen-robotics/AmazingHand)
+
+## Vérifier la sécurité sans brancher de moteur
+
+Les commandes de mouvement refusent les angles non finis (`NaN`, infini) avant tout envoi de vitesse ou de position. Chaque main utilise huit identifiants distincts compris entre 1 et 253. Le test séquentiel valide les poses d’ouverture et de fermeture avant d’activer le couple. Les commandes finies conservent les limites d’angle du matériel.
+
+Les mises à jour de la calibration et des paramètres de sécurité passent par un fichier temporaire. Si une valeur est invalide ou si la sauvegarde échoue, les réglages précédents sont conservés.
+
+```bash
+python -m unittest discover -s tests -p test_motion_safety.py
+```
+
+Cette série utilise des contrôleurs simulés. Pour exécuter également les tests de l’API après installation des dépendances Python, utilisez `python -m unittest discover -s tests`.

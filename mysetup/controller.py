@@ -7,13 +7,25 @@ from pathlib import Path
 from typing import Dict, Iterable, List
 
 from .device_detect import list_serial_devices
-from .utils import deg_to_rad, parse_position_response, rad_to_deg
+from .utils import clamp_angle, deg_to_rad, parse_position_response, rad_to_deg
 
 SERVO_ABS_LIMIT_DEG = 150.0
 
 
 class SetupError(RuntimeError):
     pass
+
+
+def _motor_target(angle_deg: float) -> float:
+    try:
+        return clamp_angle(angle_deg, -SERVO_ABS_LIMIT_DEG, SERVO_ABS_LIMIT_DEG)
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise SetupError("Motor angle must be a finite number") from exc
+
+
+def _validate_motion_ids(ids: list[int]) -> None:
+    if len(set(ids)) != len(ids) or any(not 1 <= motor_id <= 253 for motor_id in ids):
+        raise SetupError("Motion requires distinct motor IDs in range 1..253")
 
 
 class AHController:
@@ -128,8 +140,9 @@ class AHController:
     def move_motor_deg(self, motor_id: int, angle_deg: float, speed: int = 6) -> None:
         c = self._ensure_connected()
         motor_id = int(motor_id)
+        _validate_motion_ids([motor_id])
+        limited = _motor_target(angle_deg)
         self.set_speed(motor_id, speed)
-        limited = max(-SERVO_ABS_LIMIT_DEG, min(SERVO_ABS_LIMIT_DEG, float(angle_deg)))
         try:
             c.write_goal_position(motor_id, deg_to_rad(limited))
         except Exception as exc:
@@ -143,10 +156,8 @@ class AHController:
 
     def move_many_deg(self, motor_ids: Iterable[int], angles_deg: Iterable[float], speed: int = 6) -> None:
         ids = [int(motor_id) for motor_id in motor_ids]
-        angles = [
-            max(-SERVO_ABS_LIMIT_DEG, min(SERVO_ABS_LIMIT_DEG, float(angle_deg)))
-            for angle_deg in angles_deg
-        ]
+        _validate_motion_ids(ids)
+        angles = [_motor_target(angle) for angle in angles_deg]
 
         if len(ids) != len(angles):
             raise SetupError(f"move_many_deg expects same number of ids and angles, got {len(ids)} vs {len(angles)}")

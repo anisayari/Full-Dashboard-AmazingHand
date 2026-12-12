@@ -46,6 +46,9 @@ class SequentialHandTester:
             time.sleep(0.35)
 
     def test_hand(self, hand_name: str, cycles: int = 1, pause: float = 0.5) -> None:
+        # Validate both poses before energizing any motor.
+        for pose in ("open", "close"):
+            hand_targets_from_states(self.config, hand_name, [pose] * 4)
         ids = hand_expected_ids(self.config, hand_name)
         self.controller.set_torque_many(ids, mode=1)
         time.sleep(0.2)

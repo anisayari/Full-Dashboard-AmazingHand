@@ -17,6 +17,7 @@ import threading
 import time
 import wave
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from copy import deepcopy
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -26,7 +27,7 @@ from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 import httpx
 import numpy as np
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, FiniteFloat
 from sklearn.cross_decomposition import PLSRegression
 from sklearn.decomposition import PCA
 from sklearn.ensemble import ExtraTreesRegressor
@@ -134,6 +135,7 @@ from mysetup.arduino_bridge import (
 )
 from mysetup.runtime_logs import get_run_logger
 from mysetup.sequential_test import SequentialHandTester
+from mysetup.utils import clamp_angle
 
 SERVO_ABS_LIMIT_DEG = 150.0
 MAX_SERVO_SPEED = 200
@@ -319,7 +321,7 @@ class Esp32FirmwareWifiRequest(BaseModel):
 
 class HandUpdateRequest(BaseModel):
     ids: list[int] | None = None
-    middle_pos_deg: list[float] | None = None
+    middle_pos_deg: list[FiniteFloat] | None = None
     motor_direction: list[int] | None = None
 
 
@@ -352,7 +354,7 @@ class FingerVectorRequest(BaseModel):
 
 
 class HandMotorTargetsRequest(BaseModel):
-    target_deg: list[float] = Field(default_factory=list)
+    target_deg: list[FiniteFloat] = Field(default_factory=list)
     speed: int | None = None
     port: str | None = None
     baudrate: int | None = Field(default=None, ge=9_600, le=2_000_000)
@@ -419,8 +421,8 @@ class IdMappingRequest(BaseModel):
 
 class SafetyUpdateRequest(BaseModel):
     max_speed: int | None = None
-    close_angle_deg: float | None = None
-    open_angle_deg: float | None = None
+    close_angle_deg: FiniteFloat | None = None
+    open_angle_deg: FiniteFloat | None = None
 
 
 class HardwareAuditRequest(BaseModel):
@@ -473,7 +475,7 @@ class TrainingDatasetPersistRequest(BaseModel):
 class ArduinoExecuteActionRequest(BaseModel):
     action: str = Field(default="hand_status")
     hand: str | None = Field(default=None)
-    angle: float | None = Field(default=None)
+    angle: FiniteFloat | None = Field(default=None)
 
 
 class FrontendDebugLogRequest(BaseModel):
@@ -3751,7 +3753,7 @@ def _run_motor_training_thread(*, job_id: str, hand: str, samples: list[dict[str
 
 
 def _clamp_deg(value: float, lo: float = -180.0, hi: float = 180.0) -> float:
-    return max(lo, min(float(value), hi))
+    return clamp_angle(value, lo, hi)
 
 
 def _close_sign_for_finger(hand: str, finger_index: int) -> float:
@@ -6899,7 +6901,8 @@ def get_config() -> dict[str, Any]:
 @app.post("/api/config/safety")
 def update_safety(req: SafetyUpdateRequest) -> dict[str, Any]:
     with state.lock:
-        safety = state.config.setdefault("safety", {})
+        updated = deepcopy(state.config)
+        safety = updated.setdefault("safety", {})
 
         if req.max_speed is not None:
             safety["max_speed"] = max(1, min(int(req.max_speed), MAX_SERVO_SPEED))
@@ -6908,7 +6911,8 @@ def update_safety(req: SafetyUpdateRequest) -> dict[str, Any]:
         if req.open_angle_deg is not None:
             safety["open_angle_deg"] = max(5.0, min(float(req.open_angle_deg), 90.0))
 
-        save_user_config(state.config)
+        save_user_config(updated)
+        state.config = updated
         return {"safety": safety}
 
 
@@ -6928,11 +6932,14 @@ def get_hand(hand: str) -> dict[str, Any]:
 def update_hand(hand: str, req: HandUpdateRequest) -> dict[str, Any]:
     hand = _validate_hand(hand)
     with state.lock:
-        hand_cfg = state.config.setdefault("hands", {}).setdefault(hand, {})
+        updated = deepcopy(state.config)
+        hand_cfg = updated.setdefault("hands", {}).setdefault(hand, {})
 
         if req.ids is not None:
             if len(req.ids) != 8:
                 raise HTTPException(status_code=400, detail="ids must have length 8")
+            if len(set(req.ids)) != 8 or any(not 1 <= motor_id <= 253 for motor_id in req.ids):
+                raise HTTPException(status_code=400, detail="ids must be distinct and in range 1..253")
             hand_cfg["ids"] = [int(x) for x in req.ids]
 
         if req.middle_pos_deg is not None:
@@ -6945,7 +6952,8 @@ def update_hand(hand: str, req: HandUpdateRequest) -> dict[str, Any]:
                 raise HTTPException(status_code=400, detail="motor_direction must have length 8")
             hand_cfg["motor_direction"] = [1 if int(x) >= 0 else -1 for x in req.motor_direction]
 
-        save_user_config(state.config)
+        save_user_config(updated)
+        state.config = updated
         return {
             "hand": hand,
             "ids": hand_expected_ids(state.config, hand),
@@ -6967,8 +6975,10 @@ def capture_middle(hand: str) -> dict[str, Any]:
             first_err = failures[0]["error"] if failures else "unknown error"
             raise _controller_error_to_http(RuntimeError(f"{message}: {first_err}"), context=f"{hand} capture middle")
         mids = [round(values[m], 2) for m in ids]
-        state.config.setdefault("hands", {}).setdefault(hand, {})["middle_pos_deg"] = mids
-        save_user_config(state.config)
+        updated = deepcopy(state.config)
+        updated.setdefault("hands", {}).setdefault(hand, {})["middle_pos_deg"] = mids
+        save_user_config(updated)
+        state.config = updated
         failed_ids = [int(item["id"]) for item in failures]
         warning = ""
         if failures:

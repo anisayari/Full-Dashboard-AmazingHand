@@ -3,13 +3,14 @@ from __future__ import annotations
 from typing import Any
 
 from .config import hand_expected_ids, hand_middle_positions, hand_motor_directions
+from .utils import clamp_angle, finite_angle
 
 SERVO_ABS_LIMIT_DEG = 150.0
 VALID_FINGER_STATES = {"open", "middle", "close"}
 
 
 def _clamp_deg(value: float, lo: float = -SERVO_ABS_LIMIT_DEG, hi: float = SERVO_ABS_LIMIT_DEG) -> float:
-    return max(lo, min(float(value), hi))
+    return clamp_angle(value, lo, hi)
 
 
 def normalize_finger_state(value: str) -> str:
@@ -39,8 +40,8 @@ def close_command_for_state(config: dict[str, Any], hand_name: str, finger_index
         return 0.0
 
     safety = config.get("safety", {}) if isinstance(config.get("safety"), dict) else {}
-    open_angle = abs(float(safety.get("open_angle_deg", 35.0)))
-    close_angle = abs(float(safety.get("close_angle_deg", 90.0)))
+    open_angle = abs(finite_angle(safety.get("open_angle_deg", 35.0)))
+    close_angle = abs(finite_angle(safety.get("close_angle_deg", 90.0)))
     sign = close_sign_for_finger(hand_name, finger_index)
 
     if normalized_state == "open":
@@ -58,8 +59,10 @@ def pair_targets_from_state(
     mids = hand_middle_positions(config, hand_name)
     dirs = hand_motor_directions(config, hand_name)
 
-    if len(ids) < 8 or len(mids) < 8 or len(dirs) < 8:
+    if len(ids) != 8 or len(mids) != 8 or len(dirs) != 8:
         raise ValueError("hand config must include 8 ids, middle_pos_deg and motor_direction values")
+    if len(set(ids)) != len(ids) or any(not 1 <= motor_id <= 253 for motor_id in ids):
+        raise ValueError("hand config must include distinct motor IDs in range 1..253")
     if finger_index < 0 or finger_index > 3:
         raise ValueError("finger_index must be 0..3")
 

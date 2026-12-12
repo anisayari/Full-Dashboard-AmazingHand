@@ -12,6 +12,7 @@ from typing import Literal
 
 from .device_detect import list_serial_devices
 from .runtime_logs import get_run_logger
+from .utils import clamp_angle
 
 HandProfile = Literal["left", "right", "both", "unknown"]
 HandProfileSource = Literal["configured", "device", "unknown"]
@@ -580,7 +581,7 @@ class ArduinoBridge:
         if op.startswith("servo"):
             if angle is None:
                 raise ValueError("angle is required for servo actions")
-            deg = max(0.0, min(180.0, float(angle)))
+            deg = clamp_angle(angle, 0.0, 180.0)
             hand_sel = (hand or "both").lower()
             if hand_sel not in {"left", "right", "both"}:
                 raise ValueError("hand must be left|right|both")
