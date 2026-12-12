@@ -2,6 +2,7 @@ from __future__ import annotations
 # ruff: noqa: E402
 
 import base64
+import hashlib
 import importlib.util
 import io
 import ipaddress
@@ -51,6 +52,7 @@ except Exception:
 ROOT = Path(__file__).resolve().parents[1]
 TRAINING_DATA_DIR = ROOT / "data"
 TRAINING_DATASET_PATH = TRAINING_DATA_DIR / "ai-hand-training-dataset.json"
+TRAINING_DATASET_LOCK = threading.Lock()
 MOTOR_TRAINING_SESSIONS_PATH = TRAINING_DATA_DIR / "motor-training-sessions.json"
 MOTOR_TRAIN_TEST_SAMPLES_PER_STEP = 1
 MOTOR_TRAIN_CV_FOLDS = 3
@@ -121,6 +123,7 @@ from mysetup.config import (
     hand_middle_positions,
     hand_motor_directions,
     load_config,
+    save_json,
     save_user_config,
 )
 from mysetup.controller import AHController, SetupError
@@ -466,10 +469,11 @@ class MotorModelSelectionRequest(BaseModel):
 
 
 class TrainingDatasetPersistRequest(BaseModel):
-    version: str = Field(default="ai-hand-training-v1")
+    version: Literal["ai-hand-training-v1"] = "ai-hand-training-v1"
     createdAt: str = Field(default="")
     updatedAt: str = Field(default="")
-    samples: list[dict[str, Any]] = Field(default_factory=list)
+    samples: list[dict[str, Any]]
+    base_revision: str | None = Field(default=None, max_length=64)
 
 
 class ArduinoExecuteActionRequest(BaseModel):
@@ -5443,104 +5447,96 @@ def infer_motor_targets_batch(req: MotorInferenceBatchRequest) -> dict[str, Any]
     }
 
 
+def _dataset_revision(payload: dict[str, Any]) -> str:
+    # Detect edits from other tabs even if their wall clocks are wrong or equal.
+    encoded = json.dumps(payload, sort_keys=True, allow_nan=False, separators=(",", ":")).encode()
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _read_training_dataset() -> dict[str, Any]:
+    path = TRAINING_DATASET_PATH
+    try:
+        with path.open(encoding="utf-8-sig") as file:
+            payload = json.load(file)
+            modified = os.fstat(file.fileno()).st_mtime
+        if (
+            not isinstance(payload, dict)
+            or payload.get("version", "ai-hand-training-v1") != "ai-hand-training-v1"
+            or not isinstance(payload.get("samples"), list)
+            or not all(isinstance(sample, dict) for sample in payload["samples"])
+        ):
+            raise ValueError("Invalid training dataset")
+        revision = _dataset_revision(payload)
+    except FileNotFoundError:
+        return {
+            "ok": True, "exists": False, "path": str(path), "saved_at": None,
+            "dataset": _normalize_training_dataset_payload(None), "revision": "missing",
+        }
+    except (OSError, ValueError, RecursionError) as exc:
+        # Never turn a failed read into an empty dataset that can be autosaved.
+        raise HTTPException(
+            status_code=500, detail="Training dataset unreadable. Back up and repair the file before saving."
+        ) from exc
+    return {
+        "ok": True, "exists": True, "path": str(path), "revision": revision,
+        "saved_at": datetime.fromtimestamp(modified, tz=timezone.utc).isoformat().replace("+00:00", "Z"),
+        "dataset": _normalize_training_dataset_payload(payload),
+    }
+
+
 @app.get("/api/ml/dataset")
 def get_training_dataset() -> dict[str, Any]:
-    if not TRAINING_DATASET_PATH.exists():
-        return {
-            "ok": True,
-            "exists": False,
-            "path": str(TRAINING_DATASET_PATH),
-            "saved_at": None,
-            "dataset": _normalize_training_dataset_payload(None),
-        }
-
-    try:
-        payload = json.loads(TRAINING_DATASET_PATH.read_text(encoding="utf-8"))
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Unable to parse training dataset: {exc}") from exc
-
-    stat = TRAINING_DATASET_PATH.stat()
-    return {
-        "ok": True,
-        "exists": True,
-        "path": str(TRAINING_DATASET_PATH),
-        "saved_at": datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc).isoformat().replace("+00:00", "Z"),
-        "dataset": _normalize_training_dataset_payload(payload if isinstance(payload, dict) else None),
-    }
+    with TRAINING_DATASET_LOCK:
+        return _read_training_dataset()
 
 
 @app.post("/api/ml/dataset")
 def save_training_dataset(req: TrainingDatasetPersistRequest) -> dict[str, Any]:
-    incoming_payload = _normalize_training_dataset_payload(req.model_dump())
-    incoming_updated_at = _parse_iso_datetime(incoming_payload.get("updatedAt"))
-    existing_payload = None
-    existing_updated_at = None
-    if TRAINING_DATASET_PATH.exists():
-        try:
-            existing_raw = json.loads(TRAINING_DATASET_PATH.read_text(encoding="utf-8"))
-            existing_payload = _normalize_training_dataset_payload(existing_raw if isinstance(existing_raw, dict) else None)
-            existing_updated_at = _parse_iso_datetime(existing_payload.get("updatedAt"))
-        except Exception:
-            existing_payload = None
-            existing_updated_at = None
+    payload = _normalize_training_dataset_payload(req.model_dump())
+    incoming = payload["updatedAt"]
+    incoming_date = _parse_iso_datetime(incoming)
+    if incoming_date is None or _parse_iso_datetime(payload["createdAt"]) is None:
+        raise HTTPException(status_code=422, detail="Invalid training dataset timestamp.")
 
-    if (
-        existing_payload is not None
-        and existing_updated_at is not None
-        and incoming_updated_at is not None
-        and incoming_updated_at < existing_updated_at
-    ):
-        RUN_LOGGER.write_backend(
-            "WARN",
-            "Ignoring stale AI training dataset save",
-            {
-                "path": str(TRAINING_DATASET_PATH),
-                "incoming_updated_at": incoming_payload.get("updatedAt"),
-                "stored_updated_at": existing_payload.get("updatedAt"),
-                "incoming_sample_count": len(incoming_payload.get("samples", [])),
-                "stored_sample_count": len(existing_payload.get("samples", [])),
-            },
-        )
-        stat = TRAINING_DATASET_PATH.stat()
-        return {
-            "ok": True,
-            "path": str(TRAINING_DATASET_PATH),
-            "saved_at": datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc).isoformat().replace("+00:00", "Z"),
-            "sample_count": len(existing_payload.get("samples", [])),
-            "dataset": existing_payload,
-            "stale_ignored": True,
-            "incoming_updated_at": incoming_payload.get("updatedAt"),
-            "stored_updated_at": existing_payload.get("updatedAt"),
-        }
+    # FastAPI dispatches synchronous routes to separate threads. Keep the read,
+    # revision check and atomic replacement together, independent of the motor lock.
+    with TRAINING_DATASET_LOCK:
+        current = _read_training_dataset()
+        if req.base_revision is None:
+            # Older clients only provide a timestamp.
+            previous_date = _parse_iso_datetime(current["dataset"]["updatedAt"])
+            stale = current["exists"] and previous_date is not None and incoming_date < previous_date
+        else:
+            stale = req.base_revision != current["revision"]
 
-    payload = incoming_payload
-    payload["updatedAt"] = _iso_utc_now()
-    try:
-        _write_json_atomic(TRAINING_DATASET_PATH, payload)
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Unable to save training dataset: {exc}") from exc
+        if not stale:
+            payload["updatedAt"] = _iso_utc_now()
+            try:
+                revision = _dataset_revision(payload)
+                save_json(TRAINING_DATASET_PATH, payload)
+                modified = TRAINING_DATASET_PATH.stat().st_mtime
+            except (ValueError, RecursionError) as exc:
+                raise HTTPException(status_code=422, detail="Invalid training dataset values.") from exc
+            except OSError as exc:
+                raise HTTPException(status_code=500, detail="Unable to save training dataset.") from exc
+            current = {
+                "ok": True, "exists": True, "path": str(TRAINING_DATASET_PATH),
+                "revision": revision, "dataset": payload,
+                "saved_at": datetime.fromtimestamp(modified, tz=timezone.utc).isoformat().replace("+00:00", "Z"),
+            }
 
-    stat = TRAINING_DATASET_PATH.stat()
-    RUN_LOGGER.write_backend(
-        "INFO",
-        "Saved AI training dataset",
-        {
-            "path": str(TRAINING_DATASET_PATH),
-            "incoming_updated_at": incoming_payload.get("updatedAt"),
-            "stored_updated_at": payload.get("updatedAt"),
-            "sample_count": len(payload.get("samples", [])),
-        },
-    )
-    return {
-        "ok": True,
-        "path": str(TRAINING_DATASET_PATH),
-        "saved_at": datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc).isoformat().replace("+00:00", "Z"),
-        "sample_count": len(payload.get("samples", [])),
-        "dataset": payload,
-        "stale_ignored": False,
-        "incoming_updated_at": incoming_payload.get("updatedAt"),
-        "stored_updated_at": payload.get("updatedAt"),
+    metadata = {
+        "stale_ignored": stale,
+        "sample_count": len(current["dataset"]["samples"]),
+        "incoming_updated_at": incoming,
+        "stored_updated_at": current["dataset"]["updatedAt"] if current["exists"] else None,
     }
+    RUN_LOGGER.write_backend(
+        "WARN" if stale else "INFO",
+        "Ignoring stale AI training dataset save" if stale else "Saved AI training dataset",
+        {**metadata, "path": current["path"], "incoming_sample_count": len(req.samples)},
+    )
+    return {**current, **metadata}
 
 
 @app.get("/api/debug/log-context")

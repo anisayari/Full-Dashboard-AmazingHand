@@ -254,17 +254,14 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   });
 
   if (!response.ok) {
+    const body = await response.text();
     let message = `HTTP ${response.status}`;
     try {
-      const payload = (await response.json()) as { detail?: string };
-      if (payload.detail) {
-        message = payload.detail;
-      }
+      const detail = JSON.parse(body)?.detail;
+      if (typeof detail === 'string' && detail) message = detail;
+      else if (Array.isArray(detail)) message = detail.map((item) => item?.msg).filter(Boolean).join(', ') || message;
     } catch {
-      const text = await response.text();
-      if (text) {
-        message = text;
-      }
+      if (body && response.headers.get('content-type')?.includes('text/plain')) message = body;
     }
     throw new Error(message);
   }

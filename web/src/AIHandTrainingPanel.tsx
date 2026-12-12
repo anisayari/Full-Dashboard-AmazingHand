@@ -583,6 +583,7 @@ interface TrainingDatasetStoragePayload {
   saved_at?: string | null;
   sample_count?: number;
   stale_ignored?: boolean;
+  revision?: string;
   incoming_updated_at?: string | null;
   stored_updated_at?: string | null;
   dataset: Partial<TrainingDataset> | null;
@@ -685,6 +686,7 @@ interface DefaultPoseJsonBundle {
 }
 
 interface CaptureState {
+  replaceExisting?: boolean;
   active: boolean;
   stepIndex: number;
   startedAt: number;
@@ -1010,7 +1012,11 @@ function loadScript(url: string): Promise<void> {
     script.defer = true;
     script.dataset.extUrl = url;
     script.onload = () => resolve();
-    script.onerror = () => reject(new Error(`Cannot load ${url}`));
+    script.onerror = () => {
+      script.remove();
+      scriptCache.delete(url);
+      reject(new Error(`Cannot load ${url}`));
+    };
     document.head.appendChild(script);
   });
 
@@ -1090,42 +1096,40 @@ function computeOrientationMeta(frame: ReturnType<typeof computePalmFrame>): Ori
   };
 }
 
-function normalizeDatasetPayload(raw: Partial<TrainingDataset> | null | undefined): TrainingDataset {
-  try {
-    const parsed = raw ?? {};
-    if (parsed?.version !== 'ai-hand-training-v1' || !Array.isArray(parsed.samples)) {
-      return emptyDataset();
-    }
-
-    return {
-      version: 'ai-hand-training-v1',
-      createdAt: typeof parsed.createdAt === 'string' ? parsed.createdAt : new Date().toISOString(),
-      updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : new Date().toISOString(),
-      samples: parsed.samples
-        .filter(
-          (sample): sample is TrainingSampleRecord =>
-          sample != null
-          && typeof sample.sampleId === 'string'
-          && (sample.hand === 'left' || sample.hand === 'right')
-          && typeof sample.stepId === 'string'
-          && Array.isArray(sample.features)
-          && Array.isArray(sample.outputs)
-        )
-        .map((sample) => ({
-          ...sample,
-          vectorTargetsDeg: Array.isArray(sample.vectorTargetsDeg)
-            ? sample.vectorTargetsDeg
-                .filter((entry): entry is FingerVectorDeg => entry != null && Number.isFinite(Number(entry.close)) && Number.isFinite(Number(entry.side)))
-                .map((entry) => ({ close: Number(entry.close), side: Number(entry.side) }))
-            : [],
-          motorTargetsDeg: Array.isArray(sample.motorTargetsDeg)
-            ? sample.motorTargetsDeg.map((value) => Number(value)).filter((value) => Number.isFinite(value))
-            : [],
-        })),
-    };
-  } catch {
-    return emptyDataset();
+function normalizeDatasetPayload(raw: Partial<TrainingDataset> | null): TrainingDataset {
+  if (raw?.version !== 'ai-hand-training-v1' || !Array.isArray(raw.samples)) {
+    throw new Error('Format du dataset invalide.');
   }
+  const timestamp = (value: string | undefined) => {
+    if (value === undefined) return new Date().toISOString();
+    if (typeof value !== 'string' || !Number.isFinite(Date.parse(value))) throw new Error('Date du dataset invalide.');
+    return value;
+  };
+  const validCommand = (entry: FingerVectorDeg) =>
+    entry != null && Number.isFinite(entry.close) && Number.isFinite(entry.side);
+
+  return {
+    version: raw.version,
+    createdAt: timestamp(raw.createdAt),
+    updatedAt: timestamp(raw.updatedAt),
+    samples: raw.samples.map((sample, index) => {
+      const vectors = sample?.vectorTargetsDeg ?? [];
+      const targets = sample?.motorTargetsDeg ?? [];
+      if (
+        !sample || typeof sample.sampleId !== 'string' || !sample.sampleId.trim()
+        || !['left', 'right'].includes(sample.hand)
+        || typeof sample.stepId !== 'string' || !sample.stepId.trim()
+        || !Array.isArray(sample.features) || !sample.features.length || !sample.features.every(Number.isFinite)
+        || !Array.isArray(sample.outputs) || !sample.outputs.every(validCommand)
+        || !Array.isArray(vectors) || !vectors.every(validCommand)
+        || !Array.isArray(targets) || ![0, 8].includes(targets.length) || !targets.every(Number.isFinite)
+      ) {
+        // Dropping one record or filtering motor values would silently change the import.
+        throw new Error(`Échantillon ${index + 1} invalide. Dataset inchangé.`);
+      }
+      return { ...sample, vectorTargetsDeg: vectors, motorTargetsDeg: targets };
+    }),
+  };
 }
 
 function downloadJson(filename: string, value: unknown): void {
@@ -1147,7 +1151,10 @@ function summarizeStepCounts(samples: TrainingSampleRecord[]): Record<string, nu
   }, {});
 }
 
-function buildCoverage(samples: TrainingSampleRecord[]): OrientationMeta | null {
+function buildCoverage(records: TrainingSampleRecord[]): OrientationMeta | null {
+  // Early exports can omit orientation metadata. Never invent zero angles.
+  const samples = records.filter(({ orientation }) => orientation &&
+    [orientation.yawDeg, orientation.pitchDeg, orientation.rollDeg, orientation.palmScale].every(Number.isFinite));
   if (samples.length === 0) {
     return null;
   }
@@ -2212,18 +2219,19 @@ export default function AIHandTrainingPanel({
   const rafRef = useRef<number>(0);
   const pendingFrameRef = useRef<boolean>(false);
   const runningRef = useRef<boolean>(false);
+  const cameraGeneration = useRef(0);
+  const openingCamera = useRef(false);
+  const [cameraPending, setCameraPending] = useState(false);
   const guidedTimeoutRef = useRef<number | null>(null);
   const captureBufferRef = useRef<BufferedCaptureFrame[]>([]);
-  const lastPersistedDatasetRef = useRef<string>('');
-  const datasetSaveSeqRef = useRef<number>(0);
+  const saveDatasetRef = useRef<((next: TrainingDataset) => Promise<void>) | null>(null);
+  const loadedDatasetRef = useRef<TrainingDataset | null>(null);
   const onEventRef = useRef<AIHandTrainingPanelProps['onEvent']>(onEvent);
   const onErrorRef = useRef<AIHandTrainingPanelProps['onError']>(onError);
   const onResolvePoseTargetsRef = useRef<AIHandTrainingPanelProps['onResolvePoseTargets']>(onResolvePoseTargets);
   const onPreviewPoseRef = useRef<AIHandTrainingPanelProps['onPreviewPose']>(onPreviewPose);
   const connectedRef = useRef<boolean>(connected);
   const selectedHandRef = useRef<HandName>(defaultHand);
-  const datasetRef = useRef<TrainingDataset>(emptyDataset());
-  const datasetLoadedRef = useRef<boolean>(false);
   const processResultsRef = useRef<(results: MediaPipeResults) => void>(() => undefined);
   const captureRef = useRef<CaptureState>({
     active: false,
@@ -2240,7 +2248,11 @@ export default function AIHandTrainingPanel({
 
   const [selectedHand, setSelectedHand] = useState<HandName>(defaultHand);
   const [dataset, setDataset] = useState<TrainingDataset>(() => emptyDataset());
-  const [datasetLoaded, setDatasetLoaded] = useState<boolean>(false);
+  const [datasetLoaded, setDatasetLoaded] = useState(false);
+  const [datasetIssue, setDatasetIssue] = useState<'load' | 'save' | 'conflict' | null>(null);
+  const [datasetLoadAttempt, setDatasetLoadAttempt] = useState(0);
+  const [importing, setImporting] = useState(false);
+  const datasetEditable = datasetLoaded && !datasetIssue && !importing;
   const [datasetStoragePath, setDatasetStoragePath] = useState<string>('');
   const [datasetStorageStatus, setDatasetStorageStatus] = useState<string>('Chargement du dataset...');
   const [running, setRunning] = useState<boolean>(false);
@@ -2299,14 +2311,6 @@ export default function AIHandTrainingPanel({
   useEffect(() => {
     selectedHandRef.current = selectedHand;
   }, [selectedHand]);
-
-  useEffect(() => {
-    datasetRef.current = dataset;
-  }, [dataset]);
-
-  useEffect(() => {
-    datasetLoadedRef.current = datasetLoaded;
-  }, [datasetLoaded]);
 
   const emitTrainingDebug = useCallback(
     (event: string, payload?: Record<string, unknown>, level = 'INFO') => {
@@ -2420,6 +2424,9 @@ export default function AIHandTrainingPanel({
   );
 
   const stopCamera = useCallback(async () => {
+    cameraGeneration.current += 1;
+    openingCamera.current = false;
+    setCameraPending(false);
     clearGuidedTimeout();
     runningRef.current = false;
     setRunning(false);
@@ -2443,14 +2450,6 @@ export default function AIHandTrainingPanel({
 
     const hands = handsRef.current;
     handsRef.current = null;
-    if (hands?.close) {
-      try {
-        await hands.close();
-      } catch {
-        // Ignore teardown errors.
-      }
-    }
-
     pendingFrameRef.current = false;
     captureRef.current.active = false;
     captureRef.current.guidedRun = false;
@@ -2468,6 +2467,13 @@ export default function AIHandTrainingPanel({
     setLivePoints([]);
     setLiveOrientation(null);
     setStatus('Camera stopped');
+    if (hands?.close) {
+      try {
+        await hands.close();
+      } catch {
+        // Ignore teardown errors.
+      }
+    }
   }, [clearGuidedTimeout]);
 
   const finishCapture = useCallback(
@@ -2677,11 +2683,14 @@ export default function AIHandTrainingPanel({
             datasetSampleCount: dataset.samples.length + 1,
             capturedAt: aggregatedRecord.capturedAt,
           });
-          setDataset((prev) => ({
-            ...prev,
-            updatedAt: aggregatedRecord.capturedAt,
-            samples: [...prev.samples, aggregatedRecord],
-          }));
+          // Only retire the previous pose once a new sample exists.
+          const replace = captureRef.current.replaceExisting;
+          setDataset((prev) => {
+            const retained = replace
+              ? prev.samples.filter((sample) => !(sample.hand === selectedHand && sample.stepId === sampleStep.id))
+              : prev.samples;
+            return { ...prev, updatedAt: aggregatedRecord.capturedAt, samples: [...retained, aggregatedRecord] };
+          });
         } else {
           emitTrainingDebug('capture_aggregated_empty', {
             hand: selectedHand,
@@ -2701,7 +2710,7 @@ export default function AIHandTrainingPanel({
   }, [processResults]);
 
   const startCamera = useCallback(async () => {
-    if (runningRef.current) {
+    if (runningRef.current || openingCamera.current) {
       return;
     }
     if (!navigator.mediaDevices?.getUserMedia) {
@@ -2711,9 +2720,14 @@ export default function AIHandTrainingPanel({
       return;
     }
 
+    const generation = ++cameraGeneration.current;
+    const current = () => generation === cameraGeneration.current;
+    openingCamera.current = true;
+    setCameraPending(true);
     try {
       setStatus('Loading MediaPipe...');
       await loadScript(HANDS_CDN);
+      if (!current()) return;
       if (!window.Hands) {
         throw new Error('MediaPipe Hands runtime unavailable after load.');
       }
@@ -2728,6 +2742,7 @@ export default function AIHandTrainingPanel({
         locateFile: (file: string) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`,
       });
 
+      handsRef.current = hands;
       hands.setOptions({
         maxNumHands: 2,
         modelComplexity: 1,
@@ -2736,6 +2751,7 @@ export default function AIHandTrainingPanel({
       });
 
       hands.onResults((results: MediaPipeResults) => {
+        if (!current()) return;
         try {
           processResultsRef.current(results);
         } catch (error) {
@@ -2743,8 +2759,6 @@ export default function AIHandTrainingPanel({
           setStatus(`Tracking error: ${message}`);
         }
       });
-
-      handsRef.current = hands;
 
       const stream = await navigator.mediaDevices.getUserMedia({
         video: {
@@ -2755,9 +2769,15 @@ export default function AIHandTrainingPanel({
         audio: false,
       });
 
+      // A permission request can resolve after leaving the collection panel.
+      if (!current()) {
+        stream.getTracks().forEach((track) => track.stop());
+        return;
+      }
       streamRef.current = stream;
       video.srcObject = stream;
       await video.play();
+      if (!current()) return;
 
       runningRef.current = true;
       setRunning(true);
@@ -2765,7 +2785,7 @@ export default function AIHandTrainingPanel({
       onEventRef.current?.(`AI hand training camera started for ${selectedHandRef.current}`);
 
       const loop = async () => {
-        if (!runningRef.current) {
+        if (!current() || !runningRef.current) {
           return;
         }
         const localVideo = videoRef.current;
@@ -2774,10 +2794,17 @@ export default function AIHandTrainingPanel({
           pendingFrameRef.current = true;
           try {
             await localHands.send({ image: localVideo });
+          } catch (error) {
+            if (current()) {
+              void stopCamera();
+              setStatus(`Tracking error: ${error instanceof Error ? error.message : String(error)}`);
+            }
+            return;
           } finally {
-            pendingFrameRef.current = false;
+            if (current()) pendingFrameRef.current = false;
           }
         }
+        if (!current()) return;
         rafRef.current = window.requestAnimationFrame(() => {
           void loop();
         });
@@ -2785,10 +2812,16 @@ export default function AIHandTrainingPanel({
 
       void loop();
     } catch (error) {
+      if (!current()) return;
+      void stopCamera();
       const message = error instanceof Error ? error.message : String(error);
       setStatus(`Failed: ${message}`);
       onErrorRef.current?.(message);
-      await stopCamera();
+    } finally {
+      if (current()) {
+        openingCamera.current = false;
+        setCameraPending(false);
+      }
     }
   }, [stopCamera]);
 
@@ -2831,13 +2864,6 @@ export default function AIHandTrainingPanel({
             : existingPoseCount + 1)
         )
       );
-      if (replaceExisting) {
-        setDataset((prev) => ({
-          ...prev,
-          updatedAt: new Date().toISOString(),
-          samples: prev.samples.filter((sample) => !(sample.hand === selectedHand && sample.stepId === activeStep.id)),
-        }));
-      }
       emitTrainingDebug('capture_start', {
         hand: selectedHand,
         stepId: activeStep.id,
@@ -2855,6 +2881,7 @@ export default function AIHandTrainingPanel({
       captureRef.current = {
         active: true,
         stepIndex: targetStepIndex,
+        replaceExisting,
         startedAt: performance.now(),
         lastSampleAt: 0,
         sampleCount: 0,
@@ -2939,14 +2966,10 @@ export default function AIHandTrainingPanel({
       setCaptureNote('Collecte terminee. Tu peux entrainer le modele.');
       return;
     }
-    setDataset((prev) => ({
-      ...prev,
-      updatedAt: new Date().toISOString(),
-      samples: prev.samples.filter((sample) => !(sample.hand === selectedHand && sample.stepId === nextStep.id)),
-    }));
     captureRef.current = {
       active: true,
       stepIndex: stepIndex,
+      replaceExisting: true,
       startedAt: performance.now(),
       lastSampleAt: 0,
       sampleCount: 0,
@@ -2981,17 +3004,13 @@ export default function AIHandTrainingPanel({
     async (event: ChangeEvent<HTMLInputElement>) => {
       const file = event.target.files?.[0];
       event.target.value = '';
-      if (!file) {
-        return;
-      }
-
+      if (!file || !datasetEditable || captureActive || guidedRunActive || guidedPaused || poseAutoRunActive) return;
+      setImporting(true);
       try {
-        const parsed = JSON.parse(await file.text()) as Partial<TrainingDataset>;
-        if (parsed?.version !== 'ai-hand-training-v1' || !Array.isArray(parsed.samples)) {
-          throw new Error('Fichier dataset invalide');
-        }
-        const nextDataset = normalizeDatasetPayload(parsed);
-        lastPersistedDatasetRef.current = '';
+        const nextDataset = normalizeDatasetPayload(JSON.parse(await file.text()));
+        if (dataset.samples.length && !window.confirm(
+          `Remplacer les ${dataset.samples.length} échantillons des deux mains par les ${nextDataset.samples.length} du fichier ?`
+        )) return;
         setDataset(nextDataset);
         setStepIndex(0);
         setDatasetStorageStatus(`Import du dataset: ${file.name}`);
@@ -3000,9 +3019,11 @@ export default function AIHandTrainingPanel({
         const message = error instanceof Error ? error.message : String(error);
         setDatasetStorageStatus(`Erreur import dataset: ${message}`);
         onErrorRef.current?.(message);
+      } finally {
+        setImporting(false);
       }
     },
-    []
+    [datasetEditable, captureActive, guidedRunActive, guidedPaused, poseAutoRunActive, dataset.samples.length]
   );
 
   const defaultPoseJson = useMemo(
@@ -3041,64 +3062,85 @@ export default function AIHandTrainingPanel({
     let canceled = false;
 
     const loadDataset = async () => {
+      setDatasetLoaded(false);
+      setDatasetIssue(null);
+      setDatasetStorageStatus('Chargement du dataset...');
       try {
         const response = await apiGet<TrainingDatasetStoragePayload>('/api/ml/dataset');
-        if (canceled) {
-          return;
-        }
-        const nextDataset = normalizeDatasetPayload(response.dataset ?? undefined);
-        const incomingUpdatedAtMs = Date.parse(nextDataset.updatedAt);
-        const currentUpdatedAtMs = Date.parse(datasetRef.current.updatedAt);
-        const canCompareTimestamps = Number.isFinite(incomingUpdatedAtMs) && Number.isFinite(currentUpdatedAtMs);
-        if (
-          datasetLoadedRef.current
-          && canCompareTimestamps
-          && currentUpdatedAtMs > incomingUpdatedAtMs
-          && datasetRef.current.samples.length >= nextDataset.samples.length
-        ) {
-          emitTrainingDebug('dataset_load_stale_ignored', {
-            path: String(response.path ?? ''),
-            responseSampleCount: nextDataset.samples.length,
-            responseUpdatedAt: nextDataset.updatedAt,
-            currentSampleCount: datasetRef.current.samples.length,
-            currentUpdatedAt: datasetRef.current.updatedAt,
-          }, 'WARN');
-          return;
-        }
-        lastPersistedDatasetRef.current = JSON.stringify(nextDataset);
-        setDataset(nextDataset);
+        if (canceled) return;
+        const initial = normalizeDatasetPayload(response.dataset);
+        loadedDatasetRef.current = initial;
+        let revision = response.revision;
+        let pending: TrainingDataset | null = null;
+        let saving = false;
+        // Only one write in flight. Subsequent edits replace the waiting snapshot.
+        // Submitted edits still finish when the user switches dashboard tabs.
+        saveDatasetRef.current = async (next) => {
+          pending = next;
+          if (saving) return;
+          saving = true;
+          if (!canceled) {
+            setDatasetIssue(null);
+            setDatasetStorageStatus('Sauvegarde en cours…');
+          }
+          try {
+            while (pending) {
+              const snapshot: TrainingDataset = pending;
+              pending = null;
+              const result = await apiPost<TrainingDatasetStoragePayload>('/api/ml/dataset', {
+                ...snapshot, base_revision: revision,
+              });
+              if (result.stale_ignored) {
+                if (!canceled) {
+                  setDatasetIssue('conflict');
+                  setDatasetStorageStatus('Conflit de sauvegarde. Exportez vos modifications avant de recharger le fichier.');
+                  emitTrainingDebug('dataset_save_stale_ignored', { sampleCount: snapshot.samples.length }, 'WARN');
+                }
+                return;
+              }
+              if (!result.ok || (revision && !result.revision)) throw new Error('Sauvegarde non confirmée.');
+              revision = result.revision;
+              if (!canceled && !pending) {
+                setDatasetStorageStatus(result.saved_at
+                  ? `Sauvegarde auto: ${new Date(result.saved_at).toLocaleTimeString('fr-FR')}`
+                  : 'Sauvegarde auto OK');
+                emitTrainingDebug('dataset_save_done', { sampleCount: snapshot.samples.length });
+              }
+            }
+          } catch (error) {
+            if (canceled) return;
+            const message = error instanceof Error ? error.message : String(error);
+            setDatasetIssue('save');
+            setDatasetStorageStatus(`Erreur sauvegarde dataset: ${message}`);
+            emitTrainingDebug('dataset_save_error', { message }, 'ERROR');
+            onErrorRef.current?.(message);
+          } finally {
+            saving = false;
+          }
+        };
+        setDataset(initial);
         setDatasetStoragePath(String(response.path ?? ''));
-        setDatasetStorageStatus(
-          response.exists
-            ? 'Dataset charge depuis le dossier data.'
-            : 'Nouveau dataset initialise dans le dossier data.'
-        );
-        emitTrainingDebug('dataset_loaded', {
-          exists: Boolean(response.exists),
-          path: String(response.path ?? ''),
-          sampleCount: nextDataset.samples.length,
-          updatedAt: nextDataset.updatedAt,
-        });
+        setDatasetStorageStatus(response.exists
+          ? 'Dataset charge depuis le dossier data.'
+          : 'Nouveau dataset initialise dans le dossier data.');
+        setDatasetLoaded(true);
+        emitTrainingDebug('dataset_loaded', { exists: response.exists, sampleCount: initial.samples.length });
       } catch (error) {
-        if (canceled) {
-          return;
-        }
+        if (canceled) return;
         const message = error instanceof Error ? error.message : String(error);
+        setDatasetIssue('load');
         setDatasetStorageStatus(`Erreur chargement dataset: ${message}`);
         emitTrainingDebug('dataset_load_error', { message }, 'ERROR');
         onErrorRef.current?.(message);
-      } finally {
-        if (!canceled) {
-          setDatasetLoaded(true);
-        }
       }
     };
 
     void loadDataset();
     return () => {
       canceled = true;
+      saveDatasetRef.current = null;
     };
-  }, [emitTrainingDebug]);
+  }, [datasetLoadAttempt, emitTrainingDebug]);
 
   useEffect(() => {
     void loadTrainingSessions();
@@ -3116,89 +3158,15 @@ export default function AIHandTrainingPanel({
   }, [selectedTrainingSessionId, trainingSessions]);
 
   useEffect(() => {
-    if (!datasetLoaded) {
-      return;
+    if (datasetLoaded && !datasetIssue && dataset !== loadedDatasetRef.current) {
+      void saveDatasetRef.current?.(dataset);
     }
-
-    const nextJson = JSON.stringify(dataset);
-    if (nextJson === lastPersistedDatasetRef.current) {
-      return;
-    }
-
-    let canceled = false;
-    const timeoutId = window.setTimeout(() => {
-      void (async () => {
-        const saveSeq = datasetSaveSeqRef.current + 1;
-        datasetSaveSeqRef.current = saveSeq;
-        emitTrainingDebug('dataset_save_queued', {
-          saveSeq,
-          path: datasetStoragePath,
-          sampleCount: dataset.samples.length,
-          updatedAt: dataset.updatedAt,
-          hand: selectedHand,
-          currentStepId: currentStep.id,
-          currentStepRawCount: countRawStepSamples(dataset.samples, selectedHand, currentStep.id),
-          currentStepTrainableCount: countTrainableStepSamples(dataset.samples, selectedHand, currentStep.id),
-        });
-        try {
-          const response = await apiPost<TrainingDatasetStoragePayload>('/api/ml/dataset', dataset);
-          if (canceled) {
-            return;
-          }
-          emitTrainingDebug(
-            response.stale_ignored ? 'dataset_save_stale_ignored' : 'dataset_save_done',
-            {
-              saveSeq,
-              path: String(response.path ?? ''),
-              requestSampleCount: dataset.samples.length,
-              responseSampleCount: Number(response.sample_count ?? 0),
-              requestUpdatedAt: dataset.updatedAt,
-              incomingUpdatedAt: String(response.incoming_updated_at ?? ''),
-              storedUpdatedAt: String(response.stored_updated_at ?? response.saved_at ?? ''),
-              staleIgnored: Boolean(response.stale_ignored),
-            },
-            response.stale_ignored ? 'WARN' : 'INFO'
-          );
-          if (response.stale_ignored) {
-            setDatasetStoragePath(String(response.path ?? ''));
-            setDatasetStorageStatus('Sauvegarde stale ignoree: une version plus recente est deja sur disque.');
-            return;
-          }
-          lastPersistedDatasetRef.current = nextJson;
-          setDatasetStoragePath(String(response.path ?? ''));
-          setDatasetStorageStatus(
-            response.saved_at
-              ? `Sauvegarde auto: ${new Date(response.saved_at).toLocaleTimeString('fr-FR')}`
-              : 'Sauvegarde auto OK'
-          );
-        } catch (error) {
-          if (canceled) {
-            return;
-          }
-          const message = error instanceof Error ? error.message : String(error);
-          emitTrainingDebug('dataset_save_error', {
-            sampleCount: dataset.samples.length,
-            updatedAt: dataset.updatedAt,
-            message,
-          }, 'ERROR');
-          setDatasetStorageStatus(`Erreur sauvegarde dataset: ${message}`);
-          onErrorRef.current?.(message);
-        }
-      })();
-    }, 120);
-
-    return () => {
-      canceled = true;
-      window.clearTimeout(timeoutId);
-    };
-  }, [currentStep.id, dataset, datasetLoaded, datasetStoragePath, emitTrainingDebug, selectedHand]);
+  }, [dataset, datasetLoaded, datasetIssue]);
 
   useEffect(() => {
-    return () => {
-      clearGuidedTimeout();
-      void stopCamera();
-    };
-  }, [clearGuidedTimeout, stopCamera]);
+    if (activePanelTab !== 'data') return;
+    return () => { void stopCamera(); };
+  }, [activePanelTab, stopCamera]);
 
   const filteredSamples = useMemo(
     () => dataset.samples.filter((sample) => sample.hand === selectedHand),
@@ -3501,8 +3469,8 @@ export default function AIHandTrainingPanel({
           <span className="pill neutral">{completedStepCount}/{TRAINING_STEPS.length} poses</span>
         </div>
         <div className="row compact">
-          <button type="button" className={running ? 'danger' : undefined} style={{ minHeight: 32, fontSize: '0.78rem' }} onClick={() => { if (running) { void stopCamera(); } else { void startCamera(); } }}>
-            {running ? 'Stop Camera' : 'Start Camera'}
+          <button type="button" className={running || cameraPending ? 'danger' : undefined} style={{ minHeight: 32, fontSize: '0.78rem' }} onClick={() => { if (running || cameraPending) { void stopCamera(); } else { void startCamera(); } }}>
+            {running ? 'Stop Camera' : cameraPending ? 'Cancel Camera' : 'Start Camera'}
           </button>
           <label className="checkbox-row" style={{ fontSize: '0.74rem' }}>
             <input type="checkbox" checked={mirror} onChange={(event) => setMirror(event.target.checked)} />
@@ -3562,10 +3530,10 @@ export default function AIHandTrainingPanel({
               <div className="row compact" style={{ marginTop: 4 }}>
                 {!poseAutoRunActive && (
                   <>
-                    <button type="button" onClick={() => void startStepCapture({ replaceExisting: false, targetPoseCount: currentPoseCount + 1 })} disabled={automationActive || !running}>
+                    <button type="button" onClick={() => void startStepCapture({ replaceExisting: false, targetPoseCount: currentPoseCount + 1 })} disabled={!datasetEditable || captureActive || automationActive || !running}>
                       Capture x1
                     </button>
-                    <button type="button" className="secondary" onClick={() => void startAutoPoseCapture()} disabled={automationActive || !running}>
+                    <button type="button" className="secondary" onClick={() => void startAutoPoseCapture()} disabled={!datasetEditable || captureActive || automationActive || !running}>
                       Auto Capture x10 (1s)
                     </button>
                   </>
@@ -3585,10 +3553,10 @@ export default function AIHandTrainingPanel({
       {/* ── Main action bar ─────────────────────────────────── */}
       <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center', padding: '10px 14px', border: '1px solid var(--line)', borderRadius: 'var(--radius)', background: 'var(--card)' }}>
         {!guidedRunActive && !guidedPaused && !poseAutoRunActive && (
-          <button type="button" onClick={() => void startGuidedRun()} disabled={automationActive || !running}>Auto Collect All Poses</button>
+          <button type="button" onClick={() => void startGuidedRun()} disabled={!datasetEditable || captureActive || automationActive || !running}>Auto Collect All Poses</button>
         )}
         {guidedPaused && (
-          <button type="button" onClick={resumeNextPose}>Next Pose</button>
+          <button type="button" onClick={resumeNextPose} disabled={!datasetEditable}>Next Pose</button>
         )}
         {(guidedRunActive || guidedPaused) && (
           <button type="button" className="danger" onClick={cancelGuidedRun}>Stop</button>
@@ -3601,7 +3569,7 @@ export default function AIHandTrainingPanel({
         )}
         <div style={{ marginLeft: 'auto', display: 'flex', gap: 6 }}>
           <button type="button" className="secondary" style={{ fontSize: '0.72rem', minHeight: 30 }} onClick={() => { if (onPreviewPose) { void onPreviewPose(selectedHand, currentStep.outputs); } }} disabled={automationActive || !connected || !onPreviewPose}>Preview on Hand</button>
-          <button type="button" className="secondary" style={{ fontSize: '0.72rem', minHeight: 30 }} onClick={() => setDataset((prev) => ({ ...prev, updatedAt: new Date().toISOString(), samples: prev.samples.filter((sample) => !(sample.hand === selectedHand && sample.stepId === currentStep.id)) }))} disabled={automationActive || currentPoseCount === 0}>Clear Pose</button>
+          <button type="button" className="secondary" style={{ fontSize: '0.72rem', minHeight: 30 }} onClick={() => setDataset((prev) => ({ ...prev, updatedAt: new Date().toISOString(), samples: prev.samples.filter((sample) => !(sample.hand === selectedHand && sample.stepId === currentStep.id)) }))} disabled={!datasetEditable || captureActive || automationActive || currentPoseCount === 0}>Clear Pose</button>
         </div>
       </div>
 
@@ -3622,14 +3590,22 @@ export default function AIHandTrainingPanel({
       <div className="training-section-card">
         <div className="row">
           <button type="button" className="secondary" onClick={exportDataset} disabled={dataset.samples.length === 0}>Export Dataset</button>
-          <button type="button" className="secondary" onClick={openDatasetImport}>Import Dataset</button>
+          <button type="button" className="secondary" onClick={openDatasetImport} disabled={!datasetEditable || captureActive || automationActive || guidedPaused}>Import Dataset</button>
           <button type="button" className="secondary" onClick={exportDefaultPoseJson}>Export Pose Targets</button>
-          <button type="button" className="danger" onClick={() => setDataset((prev) => ({ ...prev, updatedAt: new Date().toISOString(), samples: prev.samples.filter((sample) => sample.hand !== selectedHand) }))} disabled={automationActive || filteredSamples.length === 0}>Clear All ({selectedHand})</button>
+          <button type="button" className="danger" onClick={() => setDataset((prev) => ({ ...prev, updatedAt: new Date().toISOString(), samples: prev.samples.filter((sample) => sample.hand !== selectedHand) }))} disabled={!datasetEditable || captureActive || automationActive || filteredSamples.length === 0}>Clear All ({selectedHand})</button>
         </div>
         <div className={`inline-note ${trainingReady ? 'ok-note' : 'warn-note'}`}>
           {trainingReady ? 'Dataset complete - ready for training.' : `${TRAINING_STEPS.length - completedStepCount} pose(s) still missing.`}
         </div>
-        <div className="inline-note">{datasetStorageStatus}</div>
+        <div className="inline-note" role={datasetIssue ? 'alert' : 'status'}>{datasetStorageStatus}</div>
+        {datasetIssue === 'load' && <button type="button" onClick={() => setDatasetLoadAttempt((n) => n + 1)}>Retry Load</button>}
+        {datasetIssue === 'save' && <button type="button" onClick={() => setDatasetIssue(null)}>Retry Save</button>}
+        {datasetIssue === 'conflict' && <button type="button" disabled={captureActive || automationActive}
+          onClick={() => {
+            if (window.confirm('Abandonner les modifications locales et recharger le dataset sur disque ?')) {
+              setDatasetLoadAttempt((n) => n + 1);
+            }
+          }}>Reload Dataset</button>}
         {datasetStoragePath && <div className="inline-note">Dataset file: {datasetStoragePath}</div>}
       </div>
         </>

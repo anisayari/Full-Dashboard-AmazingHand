@@ -41,6 +41,16 @@ Le script de démarrage vérifie l'environnement Python, les dépendances Node e
 - 🧠 `IA Training` : dataset, entraînement, chargement et inférence
 - 🔎 `Diagnostics` : audit matériel, monitoring, rapports
 
+## Sauvegarde des poses d’entraînement
+
+Le panneau **Data Collection** relit le fichier local avant d’autoriser une importation ou une capture. Si la lecture échoue, conservez une copie du fichier avant de le réparer puis utilisez **Retry Load**. Le serveur refuse de remplacer un fichier illisible. Un import valide remplace les échantillons des deux mains après confirmation. Lors d’une reprise guidée, les anciennes prises de la pose restent disponibles jusqu’à la première nouvelle capture.
+
+- **Retry Save** réessaie l’écriture de l’état courant après une panne. Attendez la confirmation avant de fermer la page.
+- En cas de conflit entre onglets, utilisez **Export Dataset** pour conserver vos modifications locales avant **Reload Dataset**. Le rechargement abandonne la copie locale. Les changements ne sont pas fusionnés automatiquement.
+- La caméra de collecte s’arrête en quittant ce panneau. **Cancel Camera** annule aussi une demande d’accès en attente.
+
+L’API locale `GET /api/ml/dataset` renvoie une révision du fichier. Incluez-la dans le champ `base_revision` de la requête POST avec la liste `samples` pour détecter les modifications concurrentes. Si la révision diffère, `stale_ignored` vaut `true` et le fichier est conservé. Sans révision, le serveur conserve le contrôle historique des dates. Lancez une seule instance du serveur pour ce répertoire de données.
+
 ## 📷 Téléop MediaPipe
 
 La téléop caméra peut tourner en deux modes :
